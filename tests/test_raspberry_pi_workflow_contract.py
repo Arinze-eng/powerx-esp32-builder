@@ -40,7 +40,18 @@ def test_workflow_runs_the_program_and_returns_its_output() -> None:
     # Never execute sources that failed validation.
     assert "steps.python.outputs.status == '0'" in text
     # A hung program (a loop with no exit) must not hold the runner.
-    assert "timeout" in text
+    assert "timeout 120" in text
+    # --preserve-status would report the limit as 143, not 124 (see the
+    # result-package tests): the browser reads 124 as "stopped at the limit".
+    assert "--preserve-status" not in text
+    # The program runs from its own folder, as it would on a Pi.
+    assert "(cd /tmp/powerx-source && timeout 120" in text
+    # The run step says whether it ran, so no exit status is invented when not.
+    assert "echo 'ran=true'" in text
+    assert "echo 'ran=false'" in text
+    assert "RUN_RAN:" in text
+    assert "'program_runner'" in text
+    assert "'program_error'" in text
 
 
 def test_decode_failure_cannot_run_pico_setup_or_build() -> None:

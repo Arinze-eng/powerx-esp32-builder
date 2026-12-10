@@ -153,17 +153,23 @@ jobs:
             ENTRY=$(find /tmp/powerx-source -name '*.py' ! -name 'test_*' ! -name '*_test.py' | sort | head -1)
           fi
           if [ -z "$ENTRY" ]; then
-            echo 'No runnable Python entry point (add a main.py).' | tee /tmp/run.log
-            echo 'status=0' >> "$GITHUB_OUTPUT"
+            # Nothing ran: no exit status exists, so do not report one.
+            echo 'ran=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "=== Running $(basename "$ENTRY") ===" | tee /tmp/run.log
-          timeout --preserve-status 120 python3 -u "$ENTRY" >> /tmp/run.log 2>&1
+          # Run from the program's own folder, as on a Pi, so relative file
+          # reads resolve. Plain timeout (no preserve flag): on the limit it
+          # exits 124, which the browser reports as a stopped run.
+          (cd /tmp/powerx-source && timeout 120 python3 -u "$ENTRY") >> /tmp/run.log 2>&1
           RUN_STATUS=$?
-          if [ "$RUN_STATUS" -ne 0 ]; then
+          if [ "$RUN_STATUS" -eq 124 ]; then
+            echo "Program stopped after 120 s: it did not exit." >> /tmp/run.log
+          elif [ "$RUN_STATUS" -ne 0 ]; then
             echo "Program exited with status $RUN_STATUS." >> /tmp/run.log
           fi
           echo "status=$RUN_STATUS" >> "$GITHUB_OUTPUT"
+          echo 'ran=true' >> "$GITHUB_OUTPUT"
 
       - name: Setup Arduino CLI
         if: always() && steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
@@ -203,6 +209,7 @@ jobs:
           PYTHON_SKIP: ${{ steps.python.outputs.skip }}
           PYTHON_STATUS: ${{ steps.python.outputs.status }}
           RUN_STATUS: ${{ steps.run.outputs.status }}
+          RUN_RAN: ${{ steps.run.outputs.ran }}
           PICO_OUTCOME: ${{ steps.pico.outcome }}
           PICO_STATUS: ${{ steps.pico.outputs.status }}
           JOB_ID: ${{ inputs.job_id }}
@@ -230,13 +237,25 @@ jobs:
           # The program's own output, separate from the build log: the browser
           # prints this to the Pi serial monitor. `program_exit` distinguishes a
           # clean finish from a traceback or the run-time timeout.
+          # The run step records whether it executed at all: 'true' (exit
+          # status in RUN_STATUS), 'false' (no entry point), or empty (skipped
+          # because the syntax check or the request failed, so the build log
+          # is the output and there is no program output to report).
           if mode == 'python':
-              run_log = pathlib.Path('/tmp/run.log')
-              result['program_stdout'] = (
-                  run_log.read_text(errors='replace')[-60000:] if run_log.exists() else ''
-              )
-              raw_exit = os.environ.get('RUN_STATUS') or ''
-              result['program_exit'] = int(raw_exit) if raw_exit.isdigit() else None
+              ran = os.environ.get('RUN_RAN') or ''
+              if ran == 'true':
+                  run_log = pathlib.Path('/tmp/run.log')
+                  result['program_stdout'] = (
+                      run_log.read_text(errors='replace')[-60000:] if run_log.exists() else ''
+                  )
+                  raw_exit = os.environ.get('RUN_STATUS') or ''
+                  code = int(raw_exit) if raw_exit.isdigit() else None
+                  result['program_exit'] = code
+                  result['program_runner'] = 'github-actions-linux-python3'
+                  if code == 124:
+                      result['program_error'] = 'Stopped after 120 s: the program did not exit.'
+              elif ran == 'false':
+                  result['program_error'] = 'No runnable Python entry point (add a main.py).'
           if success and mode == 'arduino':
               bins = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.bin', recursive=True)]
               uf2s = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.uf2', recursive=True)]
