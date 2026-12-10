@@ -155,6 +155,29 @@ def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
     return bytes(image)
 
 
+def assemble_arduino_image(sketch_dir: pathlib.Path, fqbn: str) -> bytes:
+    """The flash image the simulator loads, trimmed the way the backend
+    trims its local compile: trailing erased bytes are dropped, but never
+    anything inside the application. Padding back to flash size is done by
+    whoever loads it (see padded_flash)."""
+    chip = chip_for_fqbn(fqbn)
+    image = arduino_flash_image(sketch_dir, chip)
+    app_size = arduino_parts(sketch_dir)["app"].stat().st_size
+    keep = max(len(image.rstrip(b"\xff")), APP_OFFSET + app_size)
+    return image[:keep]
+
+
+def write_merged_image(sketch_dir: pathlib.Path, fqbn: str, out: pathlib.Path) -> int:
+    try:
+        image = assemble_arduino_image(sketch_dir, fqbn)
+    except (BootError, OSError, KeyError) as error:
+        print(f"ESP32 flash image assembly failed: {error}", file=sys.stderr)
+        return 1
+    out.write_bytes(image)
+    print(f"[ESP32] Merged flash image: {len(image)} bytes at {out}")
+    return 0
+
+
 def padded_flash(image: bytes) -> bytes:
     """Pad to the smallest QEMU flash size that holds the image."""
     for size_mib in FLASH_SIZES_MIB:
@@ -272,14 +295,23 @@ def boot_image(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--mode", choices=("arduino", "espidf"), required=True)
+    parser.add_argument("--mode", choices=("arduino", "espidf"))
     parser.add_argument("--fqbn", required=True)
     parser.add_argument("--sketch-dir", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-sketch"))
     parser.add_argument("--merged-bin", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-merged.bin"))
     parser.add_argument("--seconds", type=int, default=int(os.environ.get("BOOT_SECONDS", "20")))
     parser.add_argument("--work-root", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-qemu"))
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("/tmp/qemu-boot.json"))
+    parser.add_argument(
+        "--assemble-only",
+        action="store_true",
+        help="write the Arduino flash image to --merged-bin and exit; no QEMU run",
+    )
     args = parser.parse_args(argv)
+    if args.assemble_only:
+        return write_merged_image(args.sketch_dir, args.fqbn, args.merged_bin)
+    if args.mode is None:
+        parser.error("--mode is required unless --assemble-only is given")
     if not 1 <= args.seconds <= 120:
         parser.error("--seconds must be between 1 and 120")
     outcome = boot_image(

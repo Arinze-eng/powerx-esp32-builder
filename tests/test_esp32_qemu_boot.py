@@ -111,6 +111,63 @@ def test_main_writes_json_with_program_keys(tmp_path, monkeypatch, capsys) -> No
     assert set(data) == {"program_runner", "program_stdout", "program_exit", "program_error"}
 
 
+def test_assembled_image_keeps_app_and_drops_trailing_erased_bytes(tmp_path, monkeypatch) -> None:
+    _fake_arduino_build(tmp_path)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32")
+    assert len(image) == 0x10000 + len(b"APP!")
+    assert image[0x1000:0x1004] == b"BOOT"
+    assert image[0x10000:] == b"APP!"
+
+
+def test_assembled_image_never_cuts_inside_an_app_that_ends_in_0xff(tmp_path, monkeypatch) -> None:
+    _fake_arduino_build(tmp_path)
+    (tmp_path / "build" / "esp32.esp32.esp32" / "powerx.ino.bin").write_bytes(b"AP\xff\xff")
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32")
+    assert image[0x10000:] == b"AP\xff\xff"
+
+
+def test_assembled_image_uses_c3_layout(tmp_path, monkeypatch) -> None:
+    _fake_arduino_build(tmp_path)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32c3")
+    assert image[0x0:0x4] == b"BOOT"
+    assert image[0x10000:0x10004] == b"APP!"
+
+
+def test_write_merged_image_writes_file_and_main_flag_uses_it(tmp_path, monkeypatch) -> None:
+    _fake_arduino_build(tmp_path)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    out = tmp_path / "merged.bin"
+    code = boot.main(
+        [
+            "--assemble-only",
+            "--fqbn", "esp32:esp32:esp32",
+            "--sketch-dir", str(tmp_path),
+            "--merged-bin", str(out),
+        ]
+    )
+    assert code == 0
+    assert out.read_bytes() == boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32")
+
+
+def test_assemble_only_fails_cleanly_for_unknown_fqbn(tmp_path, monkeypatch, capsys) -> None:
+    _fake_arduino_build(tmp_path)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    out = tmp_path / "merged.bin"
+    code = boot.write_merged_image(tmp_path, "esp32:esp32:esp99", out)
+    assert code == 1
+    assert not out.exists()
+    assert "assembly failed" in capsys.readouterr().err
+
+
+def test_assemble_only_fails_cleanly_when_parts_are_missing(tmp_path) -> None:
+    out = tmp_path / "merged.bin"
+    assert boot.write_merged_image(tmp_path, "esp32:esp32:esp32", out) == 1
+    assert not out.exists()
+
+
 def test_missing_shared_libraries_is_empty_for_a_working_binary() -> None:
     assert boot.missing_shared_libraries(pathlib.Path(sys.executable)) == []
 

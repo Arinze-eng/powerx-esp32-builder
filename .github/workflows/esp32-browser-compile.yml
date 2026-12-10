@@ -203,6 +203,15 @@ jobs:
             )
             arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
             status=${PIPESTATUS[0]}
+            if [ "$status" = "0" ]; then
+              # The exported parts are not flashable on their own: build the
+              # flash image the simulator loads (bootloader, partitions, app).
+              python3 scripts/esp32_qemu_boot.py --assemble-only \
+                --fqbn "$fqbn" \
+                --sketch-dir /tmp/powerx-sketch \
+                --merged-bin /tmp/powerx-merged.bin 2>&1 | tee -a /tmp/compile.log
+              status=${PIPESTATUS[0]}
+            fi
           fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"

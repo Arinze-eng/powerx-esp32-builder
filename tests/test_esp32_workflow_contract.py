@@ -49,3 +49,17 @@ def test_package_step_returns_serial_output_keys() -> None:
     assert "/tmp/qemu-boot.json" in text
     for key in ("program_runner", "program_stdout", "program_exit", "program_error"):
         assert f"'{key}'" in text
+
+
+def test_arduino_build_assembles_a_flashable_image_before_packaging() -> None:
+    """The exported Arduino parts are not flashable alone; the package step
+    must receive the merged flash image, and a failed assembly fails the build."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    compile_step = text.index("arduino-cli compile --fqbn")
+    assemble = text.index("scripts/esp32_qemu_boot.py --assemble-only", compile_step)
+    package = text.index("- name: Package compile result")
+    assert compile_step < assemble < package
+    assert "--merged-bin /tmp/powerx-merged.bin" in text[assemble:package]
+    assemble_block = text[compile_step:package]
+    assert 'if [ "$status" = "0" ]; then' in assemble_block
+    assert "status=${PIPESTATUS[0]}" in assemble_block[assemble_block.index("--assemble-only") :]
