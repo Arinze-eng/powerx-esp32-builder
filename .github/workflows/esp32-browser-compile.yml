@@ -44,6 +44,17 @@ jobs:
           mode = str(payload.get('language') or 'arduino').lower()
           if mode not in ('arduino', 'espidf'):
               raise SystemExit(f'unsupported ESP32 language mode: {mode}')
+          # Arduino-ESP32 uses the classic `esp32` board definition for both
+          # common DevKit revisions. Accept the names emitted by board pickers
+          # and normalize them before arduino-cli sees the request.
+          board_aliases = {
+              'esp32:esp32:esp32dev': 'esp32:esp32:esp32',
+              'esp32:esp32:esp32doit-devkit-v1': 'esp32:esp32:esp32',
+              'esp32:esp32:esp32-devkit-v1': 'esp32:esp32:esp32',
+              'esp32:esp32:esp32-devkit-v4': 'esp32:esp32:esp32',
+              'esp32:esp32:esp32devkitv4': 'esp32:esp32:esp32',
+          }
+          payload['board_fqbn'] = board_aliases.get(board.lower(), board)
           if mode == 'arduino' and payload.get('spiffs_files'):
               raise SystemExit('SPIFFS files require language=espidf in GitHub Actions mode')
           sketch = pathlib.Path('/tmp/powerx-sketch')
@@ -118,8 +129,17 @@ jobs:
           fqbn = json.load(open('/tmp/powerx-request.json'))['board_fqbn']
           parts = fqbn.split(':')
           variant = parts[2] if len(parts) > 2 else 'esp32'
-          aliases = {'esp32dev': 'esp32', 'esp32s3': 'esp32s3', 'esp32c3': 'esp32c3', 'esp32c6': 'esp32c6', 'esp32s2': 'esp32s2', 'esp32h2': 'esp32h2'}
-          print(aliases.get(variant, 'esp32'))
+          aliases = {
+              'esp32': 'esp32', 'esp32dev': 'esp32',
+              'esp32doit-devkit-v1': 'esp32', 'esp32-devkit-v1': 'esp32',
+              'esp32-devkit-v4': 'esp32', 'esp32devkitv4': 'esp32',
+              'esp32s2': 'esp32s2', 'esp32s3': 'esp32s3',
+              'esp32c3': 'esp32c3', 'esp32c6': 'esp32c6', 'esp32h2': 'esp32h2',
+          }
+          try:
+              print(aliases[variant.lower()])
+          except KeyError:
+              raise SystemExit(f'unsupported ESP-IDF ESP32 target in FQBN: {variant}')
           PY
           )
             mkdir -p /tmp/powerx-idf/main
