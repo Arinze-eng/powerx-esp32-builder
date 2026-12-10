@@ -25,6 +25,24 @@ def test_workflow_covers_all_raspberry_pi_kinds_and_rejects_invalid_paths() -> N
     assert "duplicate source filename" in text
 
 
+def test_workflow_runs_the_program_and_returns_its_output() -> None:
+    """A Pi run must produce program output, not only a syntax check.
+
+    The browser has no QEMU guest, so the builder's program output IS the Pi
+    serial monitor. Without a run step the board shows an empty terminal.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "- name: Run the program" in text
+    assert "python3 -u" in text
+    assert "/tmp/run.log" in text
+    assert "'program_stdout'" in text
+    assert "'program_exit'" in text
+    # Never execute sources that failed validation.
+    assert "steps.python.outputs.status == '0'" in text
+    # A hung program (a loop with no exit) must not hold the runner.
+    assert "timeout" in text
+
+
 def test_decode_failure_cannot_run_pico_setup_or_build() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     gate = "steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true'"

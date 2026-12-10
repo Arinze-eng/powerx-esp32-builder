@@ -127,6 +127,44 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
+      - name: Run the program
+        # `continue-on-error` on the validator makes its `outcome` success even
+        # when it exits non-zero, so gate on the status it recorded instead:
+        # never execute sources that failed the syntax check.
+        if: always() && steps.decode.outcome == 'success' && steps.python.outputs.status == '0'
+        id: run
+        continue-on-error: true
+        run: |
+          mode=$(cat /tmp/powerx-mode 2>/dev/null || true)
+          if [ "$mode" != python ]; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'skip=false' >> "$GITHUB_OUTPUT"
+          # A Raspberry Pi program runs on a Linux host, and this runner is
+          # one. Executing it here and streaming the output back is what lets
+          # a Pi board RUN in the browser without the QEMU guest (which is not
+          # part of this image). Entry point: main.py, else the first non-test
+          # module. A hard timeout keeps a daemon loop from hanging the job.
+          ENTRY=''
+          if [ -f /tmp/powerx-source/main.py ]; then
+            ENTRY=/tmp/powerx-source/main.py
+          else
+            ENTRY=$(find /tmp/powerx-source -name '*.py' ! -name 'test_*' ! -name '*_test.py' | sort | head -1)
+          fi
+          if [ -z "$ENTRY" ]; then
+            echo 'No runnable Python entry point (add a main.py).' | tee /tmp/run.log
+            echo 'status=0' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "=== Running $(basename "$ENTRY") ===" | tee /tmp/run.log
+          timeout --preserve-status 120 python3 -u "$ENTRY" >> /tmp/run.log 2>&1
+          RUN_STATUS=$?
+          if [ "$RUN_STATUS" -ne 0 ]; then
+            echo "Program exited with status $RUN_STATUS." >> /tmp/run.log
+          fi
+          echo "status=$RUN_STATUS" >> "$GITHUB_OUTPUT"
+
       - name: Setup Arduino CLI
         if: always() && steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
         uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
@@ -164,6 +202,7 @@ jobs:
           DECODE_OUTCOME: ${{ steps.decode.outcome }}
           PYTHON_SKIP: ${{ steps.python.outputs.skip }}
           PYTHON_STATUS: ${{ steps.python.outputs.status }}
+          RUN_STATUS: ${{ steps.run.outputs.status }}
           PICO_OUTCOME: ${{ steps.pico.outcome }}
           PICO_STATUS: ${{ steps.pico.outputs.status }}
           JOB_ID: ${{ inputs.job_id }}
@@ -188,6 +227,16 @@ jobs:
               'stderr': '' if success else stdout,
               'error': None if success else f'Raspberry Pi GitHub Actions check failed.\n{stdout[-12000:]}',
           }
+          # The program's own output, separate from the build log: the browser
+          # prints this to the Pi serial monitor. `program_exit` distinguishes a
+          # clean finish from a traceback or the run-time timeout.
+          if mode == 'python':
+              run_log = pathlib.Path('/tmp/run.log')
+              result['program_stdout'] = (
+                  run_log.read_text(errors='replace')[-60000:] if run_log.exists() else ''
+              )
+              raw_exit = os.environ.get('RUN_STATUS') or ''
+              result['program_exit'] = int(raw_exit) if raw_exit.isdigit() else None
           if success and mode == 'arduino':
               bins = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.bin', recursive=True)]
               uf2s = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.uf2', recursive=True)]
