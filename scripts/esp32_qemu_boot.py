@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Boot a compiled ESP32 image in Espressif QEMU and capture its UART output.
+
+Runs after a successful ESP32 compile in the GitHub Actions workflow. The
+output is the board's serial monitor: whatever the sketch prints on UART0
+during the boot window. The build result is not changed by this script; it
+writes its own JSON file that the workflow merges into result.json.
+
+Flash layout:
+  - espidf: `idf.py merge-bin` already produced a complete flash image.
+  - arduino: arduino-cli exports the parts separately. They are placed at
+    the offsets Arduino-ESP32 uses: bootloader (0x1000 on ESP32 and ESP32-S2,
+    0x0 on the newer chips), partition table 0x8000, boot_app0 0xE000 and the
+    application 0x10000.
+
+Exit code 124 from `timeout` is the expected result for a sketch that loops
+forever; it means the program was still running when the window closed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+
+QEMU_RELEASE = "esp-develop-9.2.2-20261109"
+QEMU_BASE_URL = f"https://github.com/espressif/qemu/releases/download/{QEMU_RELEASE}"
+QEMU_RUNNER_NAME = "espressif-qemu-9.2.2"
+
+# arch -> (release asset, SHA-256 of that asset, qemu binary name)
+QEMU_ASSETS = {
+    "xtensa": (
+        "qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz",
+        "fbc3bffa9fa71192847969a627a584aabe2e86d85bed4902a096ff06c2b8a815",
+        "qemu-system-xtensa",
+    ),
+    "riscv32": (
+        "qemu-riscv32-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz",
+        "afa59465495295b8aa4f804768983fa30b0bbf33d0f68a047f9caa436b9164c0",
+        "qemu-system-riscv32",
+    ),
+}
+
+# chip -> (QEMU architecture, QEMU machine). ESP32-S2 has no machine in this
+# release, so it is reported as not bootable rather than silently skipped.
+QEMU_MACHINES = {
+    "esp32": ("xtensa", "esp32"),
+    "esp32s3": ("xtensa", "esp32s3"),
+    "esp32c3": ("riscv32", "esp32c3"),
+    "esp32c6": ("riscv32", "esp32c6"),
+    "esp32h2": ("riscv32", "esp32h2"),
+}
+
+# FQBN variant (after the workflow's alias normalisation) -> chip.
+VARIANT_CHIPS = {
+    "esp32": "esp32",
+    "esp32cam": "esp32",
+    "esp32s2": "esp32s2",
+    "esp32s3": "esp32s3",
+    "esp32c3": "esp32c3",
+    "esp32c6": "esp32c6",
+    "esp32h2": "esp32h2",
+}
+
+# Bootloader flash offset per chip. Everything else is the same across chips.
+BOOTLOADER_OFFSETS = {"esp32": 0x1000, "esp32s2": 0x1000}
+DEFAULT_BOOTLOADER_OFFSET = 0x0
+PARTITION_TABLE_OFFSET = 0x8000
+BOOT_APP0_OFFSET = 0xE000
+APP_OFFSET = 0x10000
+
+# Flash sizes QEMU is asked for, smallest first. The image is padded up.
+FLASH_SIZES_MIB = (4, 8, 16)
+OUTPUT_LIMIT = 60000
+# QEMU prints these on stdout before the guest runs; they are not board output.
+QEMU_INFO_PREFIXES = ("Adding SPI flash device",)
+MIB = 1024 * 1024
+
+
+class BootError(Exception):
+    """The image could not be booted. The message is returned to the user."""
+
+
+def chip_for_fqbn(fqbn: str) -> str:
+    parts = str(fqbn).split(":")
+    variant = (parts[2] if len(parts) > 2 else "esp32").lower()
+    try:
+        return VARIANT_CHIPS[variant]
+    except KeyError:
+        raise BootError(f"no chip mapping for ESP32 FQBN variant {variant!r}") from None
+
+
+def bootloader_offset(chip: str) -> int:
+    return BOOTLOADER_OFFSETS.get(chip, DEFAULT_BOOTLOADER_OFFSET)
+
+
+def _one(paths: list[pathlib.Path], what: str) -> pathlib.Path:
+    if not paths:
+        raise BootError(f"arduino-cli produced no {what}")
+    return sorted(paths)[0]
+
+
+def find_boot_app0() -> pathlib.Path | None:
+    """The otadata seed Arduino-ESP32 ships. Optional: without it the
+    bootloader falls back to the first OTA app, which is what we want."""
+    roots = [
+        os.environ.get("ARDUINO_DATA_DIR", ""),
+        str(pathlib.Path.home() / ".arduino15"),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        matches = glob.glob(
+            os.path.join(root, "packages", "esp32", "hardware", "esp32", "*", "tools", "partitions", "boot_app0.bin")
+        )
+        if matches:
+            return pathlib.Path(sorted(matches)[-1])
+    return None
+
+
+def arduino_parts(sketch_dir: pathlib.Path) -> dict[str, pathlib.Path]:
+    """Locate the exported bootloader, partition table and application."""
+    bins = [p for p in sketch_dir.rglob("*.bin") if p.is_file()]
+    return {
+        "bootloader": _one([p for p in bins if p.name.endswith(".ino.bootloader.bin")], "bootloader"),
+        "partitions": _one([p for p in bins if p.name.endswith(".ino.partitions.bin")], "partition table"),
+        "app": _one([p for p in bins if p.name.endswith(".ino.bin")], "application binary"),
+    }
+
+
+def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
+    parts = arduino_parts(sketch_dir)
+    image = bytearray(b"\xff" * (4 * MIB))
+    placements = [
+        (bootloader_offset(chip), parts["bootloader"]),
+        (PARTITION_TABLE_OFFSET, parts["partitions"]),
+        (APP_OFFSET, parts["app"]),
+    ]
+    boot_app0 = find_boot_app0()
+    if boot_app0 is not None:
+        placements.append((BOOT_APP0_OFFSET, boot_app0))
+    for offset, path in placements:
+        data = path.read_bytes()
+        if offset + len(data) > len(image):
+            image.extend(b"\xff" * (offset + len(data) - len(image)))
+        image[offset : offset + len(data)] = data
+    return bytes(image)
+
+
+def padded_flash(image: bytes) -> bytes:
+    """Pad to the smallest QEMU flash size that holds the image."""
+    for size_mib in FLASH_SIZES_MIB:
+        size = size_mib * MIB
+        if len(image) <= size:
+            return image + b"\xff" * (size - len(image))
+    raise BootError(f"flash image is {len(image)} bytes, larger than {FLASH_SIZES_MIB[-1]} MiB")
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch_qemu(arch: str, install_dir: pathlib.Path) -> pathlib.Path:
+    """Download, verify and unpack the Espressif QEMU build for one arch.
+
+    Returns the qemu binary inside the unpacked tree. The tarball lays out
+    `qemu/bin/<binary>` and `qemu/share/qemu`; the binary reads its ROM and
+    BIOS files from the share directory (passed with -L).
+    """
+    asset, expected_sha, binary = QEMU_ASSETS[arch]
+    install_dir.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in install_dir.rglob(binary) if p.is_file()]
+    if existing:
+        return existing[0]
+    archive = install_dir / asset
+    urllib.request.urlretrieve(f"{QEMU_BASE_URL}/{asset}", archive)
+    actual = sha256_file(archive)
+    if actual != expected_sha:
+        archive.unlink(missing_ok=True)
+        raise BootError(f"QEMU archive checksum mismatch for {asset}: {actual}")
+    with tarfile.open(archive, "r:xz") as tar:
+        for member in tar.getmembers():
+            if member.name.startswith("/") or ".." in pathlib.PurePosixPath(member.name).parts:
+                raise BootError(f"unsafe path in QEMU archive: {member.name}")
+        tar.extractall(install_dir, filter="data")
+    found = [p for p in install_dir.rglob(binary) if p.is_file()]
+    if not found:
+        raise BootError(f"{binary} not found in {asset}")
+    found[0].chmod(0o755)
+    return found[0]
+
+
+def missing_shared_libraries(binary: pathlib.Path) -> list[str]:
+    result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, check=False)
+    return [line.split("=>")[0].strip() for line in result.stdout.splitlines() if "not found" in line]
+
+
+def run_qemu(
+    image: bytes,
+    chip: str,
+    qemu_binary: pathlib.Path,
+    seconds: int,
+    workdir: pathlib.Path,
+) -> tuple[str, int]:
+    """Boot the image for a fixed window and return (UART output, exit code)."""
+    _, machine = QEMU_MACHINES[chip]
+    workdir.mkdir(parents=True, exist_ok=True)
+    flash = workdir / "flash.bin"  # QEMU may write to its drive: never the original.
+    flash.write_bytes(image)
+    uart = workdir / "uart.log"  # the board's UART0 (QEMU stdout)
+    diagnostics = workdir / "qemu.err"  # QEMU's own messages (stderr)
+    share_dir = qemu_binary.parent.parent / "share" / "qemu"
+    command = [
+        "timeout", "-k", "2s", f"{seconds}s",
+        str(qemu_binary),
+        *(["-L", str(share_dir)] if share_dir.is_dir() else []),
+        "-nographic", "-machine", machine, "-nic", "none",
+        "-drive", f"file={flash},if=mtd,format=raw",
+        "-no-reboot",
+    ]
+    with uart.open("wb") as out, diagnostics.open("wb") as err:
+        completed = subprocess.run(command, stdout=out, stderr=err, check=False)
+    text = uart.read_bytes().decode("utf-8", errors="replace").replace("\r", "")
+    lines = [line for line in text.split("\n") if not line.startswith(QEMU_INFO_PREFIXES)]
+    return "\n".join(lines)[-OUTPUT_LIMIT:], completed.returncode
+
+
+def boot_image(
+    *,
+    mode: str,
+    fqbn: str,
+    sketch_dir: pathlib.Path,
+    merged_bin: pathlib.Path,
+    seconds: int,
+    work_root: pathlib.Path,
+) -> dict:
+    """Build the flash image, boot it and return the program_* result keys."""
+    outcome: dict = {"program_runner": None, "program_stdout": "", "program_exit": None, "program_error": None}
+    try:
+        chip = chip_for_fqbn(fqbn)
+        if chip not in QEMU_MACHINES:
+            raise BootError(f"{chip} has no QEMU machine in {QEMU_RUNNER_NAME}; not booted")
+        arch, _ = QEMU_MACHINES[chip]
+        if mode == "espidf":
+            image = merged_bin.read_bytes()
+        else:
+            image = arduino_flash_image(sketch_dir, chip)
+        image = padded_flash(image)
+        qemu_binary = fetch_qemu(arch, work_root / "qemu")
+        missing = missing_shared_libraries(qemu_binary)
+        if missing:
+            raise BootError("QEMU shared libraries not installed: " + ", ".join(missing))
+        text, code = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
+    except (BootError, OSError, subprocess.SubprocessError, KeyError) as error:
+        outcome["program_error"] = str(error)
+        return outcome
+    outcome.update(program_runner=QEMU_RUNNER_NAME, program_stdout=text, program_exit=code)
+    return outcome
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--mode", choices=("arduino", "espidf"), required=True)
+    parser.add_argument("--fqbn", required=True)
+    parser.add_argument("--sketch-dir", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-sketch"))
+    parser.add_argument("--merged-bin", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-merged.bin"))
+    parser.add_argument("--seconds", type=int, default=int(os.environ.get("BOOT_SECONDS", "20")))
+    parser.add_argument("--work-root", type=pathlib.Path, default=pathlib.Path("/tmp/powerx-qemu"))
+    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("/tmp/qemu-boot.json"))
+    args = parser.parse_args(argv)
+    if not 1 <= args.seconds <= 120:
+        parser.error("--seconds must be between 1 and 120")
+    outcome = boot_image(
+        mode=args.mode,
+        fqbn=args.fqbn,
+        sketch_dir=args.sketch_dir,
+        merged_bin=args.merged_bin,
+        seconds=args.seconds,
+        work_root=args.work_root,
+    )
+    args.out.write_text(json.dumps(outcome), encoding="utf-8")
+    if outcome["program_error"]:
+        print(f"QEMU boot skipped: {outcome['program_error']}", file=sys.stderr)
+    else:
+        print(outcome["program_stdout"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

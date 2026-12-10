@@ -12,6 +12,19 @@ The Raspberry Pi workflow accepts these board kinds:
 - Linux: `raspberry-pi-zero`, `raspberry-pi-1`, `raspberry-pi-2`, `raspberry-pi-3`, `raspberry-pi-4`, and `raspberry-pi-5`. Their target is `raspberry-pi:linux:<board-kind>` and their language is `python`.
 - Microcontrollers: `raspberry-pi-pico` and `pi-pico-w`. Their targets are `rp2040:rp2040:rpipico`, `arduino:mbed_rp2040:pico`, or `rp2040:rp2040:rpipicow`; languages are `arduino` or `micropython`.
 
+## ESP32 serial output and QEMU boot
+
+After a successful ESP32 build, `esp32-browser-compile.yml` boots the firmware in Espressif QEMU for 20 seconds (`scripts/esp32_qemu_boot.py`) and returns what the board prints on UART0. Its result artifact `esp32-compile-<job_id>` adds these keys to `result.json`:
+
+- `program_runner`: `espressif-qemu-9.2.2` when the boot ran, otherwise absent or null.
+- `program_stdout`: UART output (ROM boot log plus the sketch's `Serial` output), the last 60000 characters.
+- `program_exit`: `124` means the firmware was still running when the window closed, which is expected for a loop. Other values are QEMU's exit code.
+- `program_error`: why the boot was skipped (unsupported chip, flash too large, QEMU download or library failure).
+
+Chips: ESP32 (`esp32`), ESP32-S3, ESP32-C3, ESP32-C6 and ESP32-H2 boot. ESP32-S2 is not in this QEMU release and is reported as not booted. Arduino images are assembled from the exported bootloader, partition table, boot_app0 and app at the Arduino-ESP32 offsets. ESP-IDF images boot from the `idf.py merge-bin` output.
+
+The boot is best effort: a failure never fails the compile.
+
 ## Dispatch contract
 
 PowerX sends a `workflow_dispatch` request to the `main` branch with two string inputs:
@@ -19,7 +32,7 @@ PowerX sends a `workflow_dispatch` request to the `main` branch with two string 
 - `job_id`: PowerX's unique action correlation id. It is included in the workflow run name and artifact name.
 - `request_b64`: gzip-compressed, base64-encoded UTF-8 JSON containing `files`, `board_kind`, `board_fqbn`, and `language`.
 
-The workflow always uploads a one-file artifact named `raspberry-pi-compile-<job_id>`. The artifact contains `result.json` with `success`, `stdout`, `stderr`, `error`, and, for successful Pico Arduino builds, base64 `binary_content`, `binary_type: "bin"`, and optional `uf2_content`.
+The Raspberry Pi workflow always uploads a one-file artifact named `raspberry-pi-compile-<job_id>`. The artifact contains `result.json` with `success`, `stdout`, `stderr`, `error`, and, for successful Pico Arduino builds, base64 `binary_content`, `binary_type: "bin"`, and optional `uf2_content`. Linux Python runs add `program_stdout` and `program_exit`.
 
 ## PowerX configuration
 

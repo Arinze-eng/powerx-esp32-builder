@@ -101,6 +101,9 @@ jobs:
       - name: Install Arduino ESP32 core
         run: |
           if [ "$(cat /tmp/powerx-mode)" = "arduino" ]; then
+            # The core's bundled esptool imports pyserial; the runner image lacks it.
+            sudo apt-get update
+            sudo apt-get install -y python3-serial
             arduino-cli config init --overwrite
             arduino-cli config add board_manager.additional_urls \
               https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
@@ -204,6 +207,29 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
+      - name: Install QEMU runtime libraries
+        if: steps.build.outputs.status == '0'
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 libsdl2-2.0-0 \
+            libsamplerate0 libsndfile1 libpulse0 libasound2t64
+
+      - name: Boot the firmware in Espressif QEMU
+        # Runs only after a good build. The UART output is the ESP32 serial
+        # monitor. A failure here must not fail the compile itself.
+        if: steps.build.outputs.status == '0'
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          fqbn=$(python3 -c "import json; print(json.load(open('/tmp/powerx-request.json'))['board_fqbn'])")
+          timeout 240 python3 scripts/esp32_qemu_boot.py \
+            --mode "$(cat /tmp/powerx-mode)" \
+            --fqbn "$fqbn" \
+            --seconds 20 \
+            --work-root /tmp/powerx-qemu \
+            --out /tmp/qemu-boot.json
+
       - name: Package compile result
         if: always()
         env:
@@ -237,6 +263,17 @@ jobs:
               else:
                   result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()
                   result['binary_type'] = 'bin'
+              # Serial output from the QEMU boot. Missing or unreadable boot
+              # data just means no program output, never a failed compile.
+              boot = pathlib.Path('/tmp/qemu-boot.json')
+              if boot.is_file():
+                  try:
+                      boot_result = json.loads(boot.read_text(encoding='utf-8'))
+                  except ValueError:
+                      boot_result = {}
+                  for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error'):
+                      if key in boot_result:
+                          result[key] = boot_result[key]
           pathlib.Path('result.json').write_text(json.dumps(result))
           PY
 
