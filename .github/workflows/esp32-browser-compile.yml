@@ -1,0 +1,212 @@
+name: ESP32 browser compile
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_b64:
+        description: Base64-encoded compile request JSON
+        required: true
+        type: string
+      job_id:
+        description: PowerX compile job identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IDF_VERSION: v5.2.2
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decode request and materialize sources
+        env:
+          REQUEST_B64: ${{ inputs.request_b64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, os, pathlib
+          payload = json.loads(gzip.decompress(base64.b64decode(os.environ['REQUEST_B64'])))
+          if not isinstance(payload, dict):
+              raise SystemExit('compile request must be an object')
+          board = str(payload.get('board_fqbn', ''))
+          if not board.startswith('esp32:'):
+              raise SystemExit('this workflow only accepts ESP32 FQBNs')
+          files = payload.get('files') or []
+          if not files:
+              raise SystemExit('compile request has no files')
+          mode = str(payload.get('language') or 'arduino').lower()
+          if mode not in ('arduino', 'espidf'):
+              raise SystemExit(f'unsupported ESP32 language mode: {mode}')
+          if mode == 'arduino' and payload.get('spiffs_files'):
+              raise SystemExit('SPIFFS files require language=espidf in GitHub Actions mode')
+          sketch = pathlib.Path('/tmp/powerx-sketch')
+          data = pathlib.Path('/tmp/powerx-data')
+          sketch.mkdir(parents=True, exist_ok=True)
+          data.mkdir(parents=True, exist_ok=True)
+          for item in files:
+              name = str(item.get('name', ''))
+              if not name or name.startswith('/') or '..' in name.split('/'):
+                  raise SystemExit(f'invalid source filename: {name!r}')
+              path = sketch / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(str(item.get('content', '')), encoding='utf-8')
+          for item in payload.get('spiffs_files') or []:
+              name = str(item.get('name', ''))
+              if not name or name.startswith('/') or '..' in name.split('/'):
+                  raise SystemExit(f'invalid SPIFFS filename: {name!r}')
+              raw = base64.b64decode(str(item.get('content_b64', '')), validate=True)
+              path = data / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(raw)
+          pathlib.Path('/tmp/powerx-request.json').write_text(json.dumps(payload), encoding='utf-8')
+          pathlib.Path('/tmp/powerx-mode').write_text(mode, encoding='utf-8')
+          PY
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
+        with:
+          version: 1.0.4
+
+      - name: Install Arduino ESP32 core
+        run: |
+          if [ "$(cat /tmp/powerx-mode)" = "arduino" ]; then
+            arduino-cli config init --overwrite
+            arduino-cli config add board_manager.additional_urls \
+              https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+            arduino-cli core update-index
+            arduino-cli core install esp32:esp32@2.0.17
+          fi
+
+      - name: Install declared Arduino libraries
+        run: |
+          if [ "$(cat /tmp/powerx-mode)" = "arduino" ]; then
+            python3 - <<'PY'
+          import json, subprocess
+          payload = json.load(open('/tmp/powerx-request.json'))
+          for spec in payload.get('libraries') or []:
+              name = str(spec).split('@', 1)[0].strip()
+              if name:
+                  subprocess.run(['arduino-cli', 'lib', 'install', name], check=True)
+          PY
+          fi
+
+      - name: Setup ESP-IDF
+        run: |
+          if [ "$(cat /tmp/powerx-mode)" = "espidf" ]; then
+            git clone --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf.git /tmp/esp-idf
+            /tmp/esp-idf/install.sh esp32,esp32s2,esp32s3,esp32c3,esp32c6,esp32h2
+          fi
+
+      - name: Compile ESP32 project
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          : > /tmp/compile.log
+          if [ "$(cat /tmp/powerx-mode)" = "espidf" ]; then
+            source /tmp/esp-idf/export.sh
+            target=$(python3 - <<'PY'
+          import json
+          fqbn = json.load(open('/tmp/powerx-request.json'))['board_fqbn']
+          parts = fqbn.split(':')
+          variant = parts[2] if len(parts) > 2 else 'esp32'
+          aliases = {'esp32dev': 'esp32', 'esp32s3': 'esp32s3', 'esp32c3': 'esp32c3', 'esp32c6': 'esp32c6', 'esp32s2': 'esp32s2', 'esp32h2': 'esp32h2'}
+          print(aliases.get(variant, 'esp32'))
+          PY
+          )
+            mkdir -p /tmp/powerx-idf/main
+            cp -a /tmp/powerx-sketch/. /tmp/powerx-idf/main/
+            python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('/tmp/powerx-idf')
+          main = root / 'main'
+          sources = [str(p.relative_to(main)) for p in main.rglob('*') if p.suffix.lower() in {'.c', '.cc', '.cpp', '.cxx', '.s', '.S'}]
+          if not sources:
+              raise SystemExit('ESP-IDF request has no C/C++ source file')
+          (root / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(powerx_browser_compile)\n')
+          srcs = ' '.join(json.dumps(s) for s in sources)
+          cmake = f'idf_component_register(SRCS {srcs} INCLUDE_DIRS ".")\n'
+          if any((root.parent / 'powerx-data').rglob('*')):
+              cmake += 'spiffs_create_partition_image(storage ../data FLASH_IN_PROJECT)\n'
+          (main / 'CMakeLists.txt').write_text(cmake)
+          data = pathlib.Path('/tmp/powerx-data')
+          target_data = root / 'data'
+          if data.exists():
+              target_data.mkdir(parents=True, exist_ok=True)
+              for path in data.rglob('*'):
+                  if path.is_file():
+                      dest = target_data / path.relative_to(data)
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(path.read_bytes())
+          PY
+            cd /tmp/powerx-idf
+            idf.py set-target "$target" 2>&1 | tee -a /tmp/compile.log
+            idf.py build 2>&1 | tee -a /tmp/compile.log
+            idf.py merge-bin -o /tmp/powerx-merged.bin 2>&1 | tee -a /tmp/compile.log
+            status=${PIPESTATUS[0]}
+          else
+            fqbn=$(python3 -c "import json; print(json.load(open('/tmp/powerx-request.json'))['board_fqbn'])")
+            mapfile -t option_args < <(python3 - <<'PY'
+          import json
+          options = json.load(open('/tmp/powerx-request.json')).get('board_options') or {}
+          for key, value in options.items():
+              print('--board-options')
+              print(f'{key}={str(value).lower() if isinstance(value, bool) else value}')
+          PY
+            )
+            arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
+            status=${PIPESTATUS[0]}
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Package compile result
+        if: always()
+        env:
+          BUILD_STATUS: ${{ steps.build.outputs.status }}
+        run: |
+          python3 - <<'PY'
+          import base64, glob, json, os, pathlib
+          status = int(os.environ.get('BUILD_STATUS') or '1')
+          stdout = pathlib.Path('/tmp/compile.log').read_text(errors='replace') if pathlib.Path('/tmp/compile.log').exists() else ''
+          result = {
+              'success': status == 0,
+              'hex_content': None,
+              'binary_content': None,
+              'binary_type': None,
+              'stdout': stdout,
+              'stderr': '' if status == 0 else stdout,
+              'error': None if status == 0 else 'ESP32 GitHub Actions compile failed',
+          }
+          if status == 0:
+              merged = pathlib.Path('/tmp/powerx-merged.bin')
+              if merged.is_file():
+                  binary = merged
+              else:
+                  candidates = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.bin', recursive=True)]
+                  candidates = [p for p in candidates if p.name not in {'bootloader.bin', 'partitions.bin'}]
+                  binary = max(candidates, key=lambda p: p.stat().st_size) if candidates else None
+              if binary is None:
+                  result['success'] = False
+                  result['error'] = 'ESP32 compile produced no binary'
+              else:
+                  result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()
+                  result['binary_type'] = 'bin'
+          pathlib.Path('result.json').write_text(json.dumps(result))
+          PY
+
+      - name: Upload compile result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-compile-${{ inputs.job_id }}
+          path: result.json
+          retention-days: 1
