@@ -73,6 +73,14 @@ jobs:
               path = sketch / name
               path.parent.mkdir(parents=True, exist_ok=True)
               path.write_text(str(item.get('content', '')), encoding='utf-8')
+          has_root_sketch = any(
+              path.is_file() and path.parent == sketch and path.suffix.lower() == '.ino'
+              for path in sketch.iterdir()
+          )
+          if mode == 'arduino' and not has_root_sketch:
+              # Arduino CLI requires a root-level sketch .ino even when the
+              # uploaded project consists of ordinary .cpp/.c source files.
+              (sketch / 'powerx-sketch.ino').write_text('// Generated entrypoint for non-.ino Arduino sources.\n', encoding='utf-8')
           for item in payload.get('spiffs_files') or []:
               name = str(item.get('name', ''))
               if not name or name.startswith('/') or '..' in name.split('/'):
