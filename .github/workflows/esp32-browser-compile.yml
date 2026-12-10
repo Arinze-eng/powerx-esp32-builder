@@ -205,6 +205,7 @@ jobs:
           import base64, glob, json, os, pathlib
           status = int(os.environ.get('BUILD_STATUS') or '1')
           stdout = pathlib.Path('/tmp/compile.log').read_text(errors='replace') if pathlib.Path('/tmp/compile.log').exists() else ''
+          diagnostic = stdout[-12000:] if stdout else 'No compiler output was captured.'
           result = {
               'success': status == 0,
               'hex_content': None,
@@ -212,7 +213,7 @@ jobs:
               'binary_type': None,
               'stdout': stdout,
               'stderr': '' if status == 0 else stdout,
-              'error': None if status == 0 else 'ESP32 GitHub Actions compile failed',
+              'error': None if status == 0 else f'ESP32 GitHub Actions compile failed.\n{diagnostic}',
           }
           if status == 0:
               merged = pathlib.Path('/tmp/powerx-merged.bin')
@@ -224,7 +225,7 @@ jobs:
                   binary = max(candidates, key=lambda p: p.stat().st_size) if candidates else None
               if binary is None:
                   result['success'] = False
-                  result['error'] = 'ESP32 compile produced no binary'
+                  result['error'] = f'ESP32 compile produced no binary.\n{diagnostic}'
               else:
                   result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()
                   result['binary_type'] = 'bin'
