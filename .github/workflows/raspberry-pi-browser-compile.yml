@@ -13,8 +13,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -24,9 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Decode request and validate target
         id: decode
         env:
@@ -52,13 +48,19 @@ jobs:
               raise SystemExit('source files exceed 256 KB')
           root = pathlib.Path('/tmp/powerx-source')
           root.mkdir()
+          seen = set()
           for item in files:
               if not isinstance(item, dict):
                   raise SystemExit('invalid source file entry')
               name = str(item.get('name', ''))
               path = pathlib.PurePosixPath(name)
-              if not name or path.is_absolute() or any(part in ('', '.', '..') for part in path.parts):
+              if (not name or path.is_absolute() or '\\' in name
+                      or any(part in ('', '.', '..') for part in name.split('/'))
+                      or any(ord(char) < 32 or ord(char) == 127 for char in name)):
                   raise SystemExit(f'invalid source filename: {name!r}')
+              if name in seen:
+                  raise SystemExit(f'duplicate source filename: {name!r}')
+              seen.add(name)
               dest = root.joinpath(*path.parts)
               dest.parent.mkdir(parents=True, exist_ok=True)
               dest.write_text(str(item.get('content', '')), encoding='utf-8')
@@ -133,8 +135,11 @@ jobs:
         run: |
           mkdir -p /tmp/powerx-sketch
           cp -a /tmp/powerx-source/. /tmp/powerx-sketch/
-          if ! find /tmp/powerx-sketch -maxdepth 1 -type f -iname '*.ino' -print -quit | grep -q .; then
+          root_ino=$(find /tmp/powerx-sketch -maxdepth 1 -type f -iname '*.ino' -print | sort | head -n 1)
+          if [ -z "$root_ino" ]; then
             printf '// Generated Arduino sketch entrypoint.\n' > /tmp/powerx-sketch/powerx-sketch.ino
+          elif [ "$(basename "$root_ino")" != 'powerx-sketch.ino' ] && [ ! -e /tmp/powerx-sketch/powerx-sketch.ino ]; then
+            mv "$root_ino" /tmp/powerx-sketch/powerx-sketch.ino
           fi
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
