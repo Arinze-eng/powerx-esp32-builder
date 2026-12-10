@@ -161,8 +161,11 @@ jobs:
           # Run from the program's own folder, as on a Pi, so relative file
           # reads resolve. Plain timeout (no preserve flag): on the limit it
           # exits 124, which the browser reports as a stopped run.
-          (cd /tmp/powerx-source && timeout 120 python3 -u "$ENTRY") >> /tmp/run.log 2>&1
-          RUN_STATUS=$?
+          # `|| RUN_STATUS=$?`: GitHub runs this step with `bash -e`, so a
+          # non-zero exit without this guard would stop the step before it
+          # records the status and 'ran=true'.
+          RUN_STATUS=0
+          (cd /tmp/powerx-source && timeout 120 python3 -u "$ENTRY") >> /tmp/run.log 2>&1 || RUN_STATUS=$?
           if [ "$RUN_STATUS" -eq 124 ]; then
             echo "Program stopped after 120 s: it did not exit." >> /tmp/run.log
           elif [ "$RUN_STATUS" -ne 0 ]; then

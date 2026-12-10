@@ -46,6 +46,9 @@ def test_workflow_runs_the_program_and_returns_its_output() -> None:
     assert "--preserve-status" not in text
     # The program runs from its own folder, as it would on a Pi.
     assert "(cd /tmp/powerx-source && timeout 120" in text
+    # The step runs under `bash -e`: a non-zero program exit must not stop the
+    # step before it records the status and ran=true.
+    assert "|| RUN_STATUS=$?" in text
     # The run step says whether it ran, so no exit status is invented when not.
     assert "echo 'ran=true'" in text
     assert "echo 'ran=false'" in text
