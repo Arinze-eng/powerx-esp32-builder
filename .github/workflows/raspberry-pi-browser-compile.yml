@@ -1,0 +1,200 @@
+name: PowerX Raspberry Pi check
+run-name: PowerX Raspberry Pi check - ${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_b64:
+        description: Base64-encoded compile request JSON
+        required: true
+        type: string
+      job_id:
+        description: PowerX compile job identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decode request and validate target
+        id: decode
+        env:
+          REQUEST_B64: ${{ inputs.request_b64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, os, pathlib
+          payload = json.loads(gzip.decompress(base64.b64decode(os.environ['REQUEST_B64'], validate=True)))
+          if not isinstance(payload, dict):
+              raise SystemExit('compile request must be an object')
+          kind = str(payload.get('board_kind') or '')
+          fqbn = str(payload.get('board_fqbn') or '')
+          language = str(payload.get('language') or 'arduino').lower()
+          linux_kinds = {f'raspberry-pi-{name}' for name in ('zero', '1', '2', '3', '4', '5')}
+          pico_fqbns = {
+              'raspberry-pi-pico': {'rp2040:rp2040:rpipico', 'arduino:mbed_rp2040:pico'},
+              'pi-pico-w': {'rp2040:rp2040:rpipicow'},
+          }
+          files = payload.get('files') or []
+          if not isinstance(files, list) or not 1 <= len(files) <= 64:
+              raise SystemExit('request must contain between 1 and 64 source files')
+          if sum(len(str(x.get('content', '')).encode()) for x in files if isinstance(x, dict)) > 256 * 1024:
+              raise SystemExit('source files exceed 256 KB')
+          root = pathlib.Path('/tmp/powerx-source')
+          root.mkdir()
+          for item in files:
+              if not isinstance(item, dict):
+                  raise SystemExit('invalid source file entry')
+              name = str(item.get('name', ''))
+              path = pathlib.PurePosixPath(name)
+              if not name or path.is_absolute() or any(part in ('', '.', '..') for part in path.parts):
+                  raise SystemExit(f'invalid source filename: {name!r}')
+              dest = root.joinpath(*path.parts)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_text(str(item.get('content', '')), encoding='utf-8')
+          if kind in linux_kinds:
+              if fqbn != f'raspberry-pi:linux:{kind}' or language != 'python':
+                  raise SystemExit('Linux Pi checks require matching board kind, target and Python mode')
+              if not any(p.suffix.lower() == '.py' for p in root.rglob('*') if p.is_file()):
+                  raise SystemExit('Linux Pi validation requires at least one .py file')
+              mode = 'python'
+          elif kind in pico_fqbns:
+              if fqbn not in pico_fqbns[kind]:
+                  raise SystemExit('Pico board kind and FQBN do not match')
+              if language not in ('arduino', 'micropython'):
+                  raise SystemExit('Pico supports Arduino or MicroPython mode')
+              if language == 'micropython' and not any(p.suffix.lower() == '.py' for p in root.rglob('*') if p.is_file()):
+                  raise SystemExit('Pico MicroPython validation requires at least one .py file')
+              if language == 'arduino' and not any(p.suffix.lower() in ('.ino', '.cpp', '.c', '.h', '.hpp') for p in root.rglob('*') if p.is_file()):
+                  raise SystemExit('Pico Arduino build requires an Arduino/C/C++ source file')
+              mode = language
+          else:
+              raise SystemExit('unsupported Raspberry Pi board kind')
+          pathlib.Path('/tmp/powerx-mode').write_text(mode)
+          pathlib.Path('/tmp/powerx-kind').write_text(kind)
+          pathlib.Path('/tmp/powerx-fqbn').write_text(fqbn)
+          PY
+
+      - name: Validate Python syntax
+        if: always()
+        id: python
+        continue-on-error: true
+        run: |
+          mode=$(cat /tmp/powerx-mode 2>/dev/null || true)
+          if [ "$mode" != python ] && [ "$mode" != micropython ]; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'skip=false' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' 2>&1 | tee /tmp/compile.log
+          import ast, pathlib
+          root = pathlib.Path('/tmp/powerx-source')
+          files = sorted(p for p in root.rglob('*.py') if p.is_file())
+          if not files:
+              raise SystemExit('No Python source files found')
+          for path in files:
+              ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+              print(f'Syntax OK: {path.relative_to(root)}')
+          PY
+          status=${PIPESTATUS[0]}
+          if [ "$status" -eq 0 ] && [ "$(cat /tmp/powerx-mode)" = python ]; then
+            tests=$(find /tmp/powerx-source -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print)
+          if [ -n "$tests" ]; then
+              python3 -m pip install --quiet --break-system-packages pytest
+              python3 -m pytest -q $tests 2>&1 | tee -a /tmp/compile.log
+              status=${PIPESTATUS[0]}
+            else
+              echo 'No included test_*.py or *_test.py files; syntax validation only.' | tee -a /tmp/compile.log
+            fi
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Setup Arduino CLI
+        if: always() && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
+        uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
+        with:
+          version: 1.0.4
+
+      - name: Build Pico firmware
+        if: always() && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
+        id: pico
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/powerx-sketch
+          cp -a /tmp/powerx-source/. /tmp/powerx-sketch/
+          if ! find /tmp/powerx-sketch -maxdepth 1 -type f -iname '*.ino' -print -quit | grep -q .; then
+            printf '// Generated Arduino sketch entrypoint.\n' > /tmp/powerx-sketch/powerx-sketch.ino
+          fi
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index
+          arduino-cli core install rp2040:rp2040
+          arduino-cli core install arduino:mbed_rp2040
+          fqbn=$(cat /tmp/powerx-fqbn)
+          arduino-cli compile --fqbn "$fqbn" --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
+          status=${PIPESTATUS[0]}
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Package result
+        if: always()
+        env:
+          PYTHON_OUTCOME: ${{ steps.python.outcome }}
+          DECODE_OUTCOME: ${{ steps.decode.outcome }}
+          PYTHON_SKIP: ${{ steps.python.outputs.skip }}
+          PYTHON_STATUS: ${{ steps.python.outputs.status }}
+          PICO_OUTCOME: ${{ steps.pico.outcome }}
+          PICO_STATUS: ${{ steps.pico.outputs.status }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          python3 - <<'PY'
+          import base64, glob, json, os, pathlib
+          mode = pathlib.Path('/tmp/powerx-mode').read_text() if pathlib.Path('/tmp/powerx-mode').exists() else ''
+          is_python = mode in ('python', 'micropython')
+          outcome = os.environ.get('PYTHON_OUTCOME') if is_python else os.environ.get('PICO_OUTCOME')
+          raw_status = os.environ.get('PYTHON_STATUS') if is_python else os.environ.get('PICO_STATUS')
+          status = int(raw_status or ('0' if outcome == 'success' else '1'))
+          log_path = pathlib.Path('/tmp/compile.log')
+          stdout = log_path.read_text(errors='replace') if log_path.exists() else ''
+          success = os.environ.get('DECODE_OUTCOME') == 'success' and outcome == 'success' and status == 0
+          result = {
+              'success': success,
+              'hex_content': None,
+              'binary_content': None,
+              'binary_type': None,
+              'uf2_content': None,
+              'stdout': stdout,
+              'stderr': '' if success else stdout,
+              'error': None if success else f'Raspberry Pi GitHub Actions check failed.\n{stdout[-12000:]}',
+          }
+          if success and mode == 'arduino':
+              bins = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.bin', recursive=True)]
+              uf2s = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.uf2', recursive=True)]
+              if not bins:
+                  result.update(success=False, error='Pico build completed without a simulator .bin artifact.')
+              else:
+                  result['binary_content'] = base64.b64encode(max(bins, key=lambda p: p.stat().st_size).read_bytes()).decode()
+                  result['binary_type'] = 'bin'
+                  if uf2s:
+                      result['uf2_content'] = base64.b64encode(max(uf2s, key=lambda p: p.stat().st_size).read_bytes()).decode()
+          pathlib.Path('result.json').write_text(json.dumps(result))
+          PY
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raspberry-pi-compile-${{ inputs.job_id }}
+          path: result.json
+          retention-days: 1
