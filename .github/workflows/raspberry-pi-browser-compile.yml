@@ -1,5 +1,5 @@
-name: PowerX Raspberry Pi check
-run-name: PowerX Raspberry Pi check - ${{ inputs.job_id }}
+name: PowerX Raspberry Pi compile and test
+run-name: PowerX Raspberry Pi compile and test - ${{ inputs.job_id }}
 
 on:
   workflow_dispatch:
@@ -113,7 +113,12 @@ jobs:
             tests=$(find /tmp/powerx-source -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print)
           if [ -n "$tests" ]; then
               python3 -m pip install --quiet --break-system-packages pytest
-              python3 -m pytest -q $tests 2>&1 | tee -a /tmp/compile.log
+              python3 - <<'PYTEST' 2>&1 | tee -a /tmp/compile.log
+          import pathlib, pytest
+          paths = [str(p) for p in sorted(pathlib.Path('/tmp/powerx-source').rglob('*.py'))
+                   if p.name.startswith('test_') or p.name.endswith('_test.py')]
+          raise SystemExit(pytest.main(['-q', *paths]))
+          PYTEST
               status=${PIPESTATUS[0]}
             else
               echo 'No included test_*.py or *_test.py files; syntax validation only.' | tee -a /tmp/compile.log
@@ -123,13 +128,13 @@ jobs:
           exit "$status"
 
       - name: Setup Arduino CLI
-        if: always() && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
+        if: always() && steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
         uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
         with:
           version: 1.0.4
 
       - name: Build Pico firmware
-        if: always() && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
+        if: always() && steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
         id: pico
         continue-on-error: true
         run: |
