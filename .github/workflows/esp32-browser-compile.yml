@@ -53,6 +53,11 @@ jobs:
               'esp32:esp32:esp32-devkit-v1': 'esp32:esp32:esp32',
               'esp32:esp32:esp32-devkit-v4': 'esp32:esp32:esp32',
               'esp32:esp32:esp32devkitv4': 'esp32:esp32:esp32',
+              'esp32:esp32:esp32-cam': 'esp32:esp32:esp32cam',
+              'esp32:esp32:esp32-s3-devkitc-1': 'esp32:esp32:esp32s3',
+              'esp32:esp32:esp32s3-devkitc-1': 'esp32:esp32:esp32s3',
+              'esp32:esp32:esp32-c3-super-mini': 'esp32:esp32:esp32c3',
+              'esp32:esp32:esp32c3supermini': 'esp32:esp32:esp32c3',
           }
           payload['board_fqbn'] = board_aliases.get(board.lower(), board)
           if mode == 'arduino' and payload.get('spiffs_files'):
@@ -133,8 +138,11 @@ jobs:
               'esp32': 'esp32', 'esp32dev': 'esp32',
               'esp32doit-devkit-v1': 'esp32', 'esp32-devkit-v1': 'esp32',
               'esp32-devkit-v4': 'esp32', 'esp32devkitv4': 'esp32',
+              'esp32cam': 'esp32', 'esp32-cam': 'esp32',
               'esp32s2': 'esp32s2', 'esp32s3': 'esp32s3',
+              'esp32-s3-devkitc-1': 'esp32s3', 'esp32s3-devkitc-1': 'esp32s3',
               'esp32c3': 'esp32c3', 'esp32c6': 'esp32c6', 'esp32h2': 'esp32h2',
+              'esp32-c3-super-mini': 'esp32c3', 'esp32c3supermini': 'esp32c3',
           }
           try:
               print(aliases[variant.lower()])
