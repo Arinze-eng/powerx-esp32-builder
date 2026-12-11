@@ -29,7 +29,7 @@ jobs:
           REQUEST_B64: ${{ inputs.request_b64 }}
         run: |
           python3 - <<'PY'
-          import base64, gzip, json, os, pathlib
+          import base64, gzip, json, os, pathlib, re
           payload = json.loads(gzip.decompress(base64.b64decode(os.environ['REQUEST_B64'], validate=True)))
           if not isinstance(payload, dict):
               raise SystemExit('compile request must be an object')
@@ -85,6 +85,17 @@ jobs:
           pathlib.Path('/tmp/powerx-mode').write_text(mode)
           pathlib.Path('/tmp/powerx-kind').write_text(kind)
           pathlib.Path('/tmp/powerx-fqbn').write_text(fqbn)
+          libraries = payload.get('libraries') or []
+          if not isinstance(libraries, list) or len(libraries) > 32:
+              raise SystemExit('libraries must be a list of at most 32 names')
+          clean = []
+          for spec in libraries:
+              name = str(spec).split('@', 1)[0].strip()
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.+()-]{0,99}", name):
+                  raise SystemExit(f'invalid library name: {name[:100]!r}')
+              if name not in clean:
+                  clean.append(name)
+          pathlib.Path('/tmp/powerx-libraries.json').write_text(json.dumps(clean))
           PY
 
       - name: Validate Python syntax
@@ -199,7 +210,17 @@ jobs:
           arduino-cli core install rp2040:rp2040
           arduino-cli core install arduino:mbed_rp2040
           fqbn=$(cat /tmp/powerx-fqbn)
-          arduino-cli compile --fqbn "$fqbn" --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
+          # A failed library install stops the group (bash -e) and fails the
+          # build with the install error in the log, not a later "X.h not found".
+          {
+            arduino-cli lib update-index
+            python3 - <<'PY'
+          import json, subprocess
+          for name in json.load(open('/tmp/powerx-libraries.json')):
+              subprocess.run(['arduino-cli', 'lib', 'install', name], check=True)
+          PY
+            arduino-cli compile --fqbn "$fqbn" --export-binaries /tmp/powerx-sketch
+          } 2>&1 | tee /tmp/compile.log
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
