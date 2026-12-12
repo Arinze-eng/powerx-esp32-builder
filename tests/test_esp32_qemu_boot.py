@@ -172,6 +172,65 @@ def test_missing_shared_libraries_is_empty_for_a_working_binary() -> None:
     assert boot.missing_shared_libraries(pathlib.Path(sys.executable)) == []
 
 
+def _fake_build_with_declared_flash(sketch: pathlib.Path, mib: int) -> None:
+    """A build whose images declare `mib` of flash, like the core stamps it
+    for a "Flash Size: <n>MB" board option. Each exported part is a standalone
+    esp_image, so its header starts at file offset 0."""
+    build = sketch / "build" / "esp32.esp32.esp32"
+    build.mkdir(parents=True)
+    header = bytearray(24)
+    header[0] = 0xE9
+    header[3] = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4}[mib] << 4
+    (build / "powerx.ino.bootloader.bin").write_bytes(bytes(header))
+    (build / "powerx.ino.partitions.bin").write_bytes(b"PART")
+    (build / "powerx.ino.bin").write_bytes(bytes(header[:1]) + b"APP")
+
+
+def test_declared_flash_bytes_reads_the_bootloader_header(tmp_path) -> None:
+    _fake_build_with_declared_flash(tmp_path, 8)
+    parts = boot.arduino_parts(tmp_path)
+    assert boot.declared_flash_bytes(parts, "esp32") == 8 * boot.MIB
+
+
+def test_flash_image_grows_to_the_size_the_header_declares(tmp_path, monkeypatch) -> None:
+    """Regression: an 8 MB build on a 4 MB image made QEMU's flash probe fail
+    with "Detected size(4096k) smaller than ... header(8192k)" and abort in
+    do_core_init (startup.c:328) before setup() ran."""
+    _fake_build_with_declared_flash(tmp_path, 8)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.arduino_flash_image(tmp_path, "esp32")
+    assert len(image) == 8 * boot.MIB
+    assert image[0x1000] == 0xE9
+
+
+def test_sixteen_megabyte_build_is_not_attached_as_a_4_mb_drive(tmp_path, monkeypatch) -> None:
+    _fake_build_with_declared_flash(tmp_path, 16)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.padded_flash(boot.arduino_flash_image(tmp_path, "esp32"))
+    assert len(image) == 16 * boot.MIB
+
+
+def test_assembled_image_is_never_below_the_declared_flash_size(tmp_path, monkeypatch) -> None:
+    _fake_build_with_declared_flash(tmp_path, 8)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32")
+    assert len(image) >= 8 * boot.MIB
+
+
+def test_padded_flash_honours_a_declaration_in_the_image_bytes() -> None:
+    image = bytearray(b"\xff" * (0x1000 + 8))
+    image[0x1000] = 0xE9
+    image[0x1003] = 3 << 4  # 8 MiB
+    assert len(boot.padded_flash(bytes(image))) == 8 * boot.MIB
+
+
+def test_four_megabyte_build_still_boots_in_a_4_mb_drive(tmp_path, monkeypatch) -> None:
+    _fake_build_with_declared_flash(tmp_path, 4)
+    monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
+    image = boot.arduino_flash_image(tmp_path, "esp32")
+    assert len(boot.padded_flash(image)) == 4 * boot.MIB
+
+
 @pytest.mark.skipif(
     not os.environ.get("POWERX_ESP32_SKETCH_DIR"),
     reason="set POWERX_ESP32_SKETCH_DIR to a compiled Arduino sketch to boot it in QEMU",

@@ -13,6 +13,16 @@ Flash layout:
     0x0 on the newer chips), partition table 0x8000, boot_app0 0xE000 and the
     application 0x10000.
 
+Flash size: the image is always at least as large as the size its bootloader
+header declares. A board built with e.g. "Flash Size: 8MB" declares 8 MiB, and
+attaching a smaller drive makes the SPI-flash probe fail:
+  E (625) spi_flash: Detected size(4096k) smaller than the size in the binary
+          image header(8192k). Probe failed.
+  assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)
+  E (635) esp_core_dump_flash: Core dump flash config is corrupted! CRC=...
+so the sketch never reaches setup(). Declared sizes are honoured on both the
+image handed back to the simulator and the drive QEMU boots.
+
 Exit code 124 from `timeout` is the expected result for a sketch that loops
 forever; it means the program was still running when the window closed.
 """
@@ -79,6 +89,12 @@ APP_OFFSET = 0x10000
 
 # Flash sizes QEMU is asked for, smallest first. The image is padded up.
 FLASH_SIZES_MIB = (4, 8, 16)
+# Byte 3 of an esp_image_header holds the flash size in its high nibble:
+# 0..4 mean 1, 2, 4, 8, 16 MiB. An image whose header declares more flash
+# than the attached drive makes the SPI-flash probe fail, so the drive is
+# always at least the declared size (see declared_flash_bytes).
+FLASH_SIZE_NIBBLE_OFFSET = 3
+MAX_FLASH_MIB = 16
 OUTPUT_LIMIT = 60000
 # QEMU prints these on stdout before the guest runs; they are not board output.
 QEMU_INFO_PREFIXES = ("Adding SPI flash device",)
@@ -136,9 +152,51 @@ def arduino_parts(sketch_dir: pathlib.Path) -> dict[str, pathlib.Path]:
     }
 
 
+def flash_size_mib(header: bytes, at: int) -> int | None:
+    """Flash size in MiB that an esp_image_header at `at` declares, or None.
+
+    The header is reusable for the bootloader and for the application: both
+    start with the same magic and byte-3 nibble. The core stamps the size the
+    *project* was compiled for, so a "Flash Size: 8MB" board option yields an
+    8 MiB declaration even though nothing in the image is that big.
+    """
+    if len(header) < at + FLASH_SIZE_NIBBLE_OFFSET + 1 or header[at] != 0xE9:
+        return None
+    code = header[at + FLASH_SIZE_NIBBLE_OFFSET] >> 4
+    if code > 4:
+        return None
+    return 1 << code
+
+
+def declared_flash_bytes(parts: dict[str, pathlib.Path], chip: str) -> int:
+    """Flash size the exported parts require, in bytes (0 when undeclared).
+
+    The bootloader and the application are each a standalone esp_image, so
+    their header sits at file offset 0 (the flash offset is only where they
+    get placed). The largest declaration wins: one mismatch fails the probe.
+    """
+    sizes = []
+    for name in ("bootloader", "app"):
+        try:
+            data = parts[name].read_bytes()[: FLASH_SIZE_NIBBLE_OFFSET + 1]
+        except OSError:
+            continue
+        mib = flash_size_mib(data, 0)
+        if mib:
+            sizes.append(mib * MIB)
+    return max(sizes, default=0)
+
+
 def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
     parts = arduino_parts(sketch_dir)
-    image = bytearray(b"\xff" * (4 * MIB))
+    # The image must be at least as large as the bootloader header declares:
+    # QEMU's flash probe compares the attached drive with that declaration and
+    # fails ("Detected size(4096k) smaller than the size in the binary image
+    # header(8192k)") when the drive is smaller. That failure surfaces as
+    # `assert failed: do_core_init startup.c:328 (flash_ret == ESP_OK)` and
+    # then "Core dump flash config is corrupted", so the sketch never runs.
+    flash_bytes = max(declared_flash_bytes(parts, chip), FLASH_SIZES_MIB[0] * MIB)
+    image = bytearray(b"\xff" * flash_bytes)
     placements = [
         (bootloader_offset(chip), parts["bootloader"]),
         (PARTITION_TABLE_OFFSET, parts["partitions"]),
@@ -158,12 +216,18 @@ def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
 def assemble_arduino_image(sketch_dir: pathlib.Path, fqbn: str) -> bytes:
     """The flash image the simulator loads, trimmed the way the backend
     trims its local compile: trailing erased bytes are dropped, but never
-    anything inside the application. Padding back to flash size is done by
-    whoever loads it (see padded_flash)."""
+    anything inside the application, and never below the flash size the
+    bootloader header declares (a smaller drive fails QEMU's flash probe).
+    Padding back to a power-of-2 flash size is done by whoever loads it
+    (see padded_flash)."""
     chip = chip_for_fqbn(fqbn)
     image = arduino_flash_image(sketch_dir, chip)
     app_size = arduino_parts(sketch_dir)["app"].stat().st_size
-    keep = max(len(image.rstrip(b"\xff")), APP_OFFSET + app_size)
+    keep = max(
+        len(image.rstrip(b"\xff")),
+        APP_OFFSET + app_size,
+        declared_flash_bytes_in_image(image),
+    )
     return image[:keep]
 
 
@@ -178,13 +242,32 @@ def write_merged_image(sketch_dir: pathlib.Path, fqbn: str, out: pathlib.Path) -
     return 0
 
 
+def declared_flash_bytes_in_image(image: bytes) -> int:
+    """Flash size an assembled image declares, in bytes (0 when undeclared).
+
+    Checked at both bootloader offsets because a merged image carries 0xFF at
+    the one its chip does not use.
+    """
+    for offset in (BOOTLOADER_OFFSETS["esp32"], DEFAULT_BOOTLOADER_OFFSET):
+        mib = flash_size_mib(image, offset)
+        if mib:
+            return mib * MIB
+    return 0
+
+
 def padded_flash(image: bytes) -> bytes:
-    """Pad to the smallest QEMU flash size that holds the image."""
+    """Pad to the smallest QEMU flash size that holds the image.
+
+    Never smaller than the size the bootloader header declares: QEMU compares
+    the attached drive with that header and fails the probe when the drive is
+    smaller, which aborts the boot before setup() runs.
+    """
+    required = max(len(image), declared_flash_bytes_in_image(image))
     for size_mib in FLASH_SIZES_MIB:
         size = size_mib * MIB
-        if len(image) <= size:
+        if required <= size:
             return image + b"\xff" * (size - len(image))
-    raise BootError(f"flash image is {len(image)} bytes, larger than {FLASH_SIZES_MIB[-1]} MiB")
+    raise BootError(f"flash image is {required} bytes, larger than {MAX_FLASH_MIB} MiB")
 
 
 def sha256_file(path: pathlib.Path) -> str:
