@@ -36,6 +36,7 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -86,6 +87,14 @@ DEFAULT_BOOTLOADER_OFFSET = 0x0
 PARTITION_TABLE_OFFSET = 0x8000
 BOOT_APP0_OFFSET = 0xE000
 APP_OFFSET = 0x10000
+
+# Partition-table record layout, as parsed within the exported partitions .bin:
+# a 16-byte MD5 checksum over the entries, then 32-byte records from offset 16.
+# (0x8000 is where the whole table sits in flash, not within this file.) Each
+# record opens with magic 0xEB5B, stored little-endian, so bytes 5B EB.
+PARTITION_RECORDS_AT = 16
+PARTITION_TYPE_DATA = 0x01
+PARTITION_SUBTYPE_COREDUMP = 0x03
 
 # Flash sizes QEMU is asked for, smallest first. The image is padded up.
 FLASH_SIZES_MIB = (4, 8, 16)
@@ -187,6 +196,55 @@ def declared_flash_bytes(parts: dict[str, pathlib.Path], chip: str) -> int:
     return max(sizes, default=0)
 
 
+def coredump_partition(parts: dict[str, pathlib.Path]) -> tuple[int, int] | None:
+    """(offset, size) of the `coredump` partition in the exported table, or None.
+
+    Every arduino-esp32 partition CSV reserves one. Reading it from the built
+    table rather than hard-coding an offset keeps this correct across schemes
+    and flash sizes.
+    """
+    try:
+        table = parts["partitions"].read_bytes()
+    except OSError:
+        return None
+    for pos in range(PARTITION_RECORDS_AT, len(table) - 31, 32):
+        entry = table[pos : pos + 32]
+        if entry == b"\xff" * 32:
+            break
+        # struct.unpack_from reads the magic little-endian, so 0xEB5B.
+        if struct.unpack_from("<H", entry, 0)[0] != 0xEB5B:
+            continue
+        kind, subtype = entry[2], entry[3]
+        offset, size = struct.unpack_from("<II", entry, 8)
+        label = entry[16:32].split(b"\x00", 1)[0].decode("utf-8", "replace")
+        # ESP_PARTITION_TYPE_DATA (0x01) with the coredump subtype (0x03).
+        if kind == PARTITION_TYPE_DATA and (subtype == PARTITION_SUBTYPE_COREDUMP or label == "coredump"):
+            return offset, size
+    return None
+
+
+def blank_coredump_region(image: bytearray, parts: dict[str, pathlib.Path]) -> None:
+    """Write the coredump partition as all-zero instead of 0xFF erased.
+
+    esp_core_dump_flash reads a 4-byte core-dump size at the start of its
+    partition to decide whether a dump is stored. On erased (0xFF) flash that
+    word is 0xFFFFFFFF, which is neither a valid header nor the value the
+    library accepts for "empty", so the check fails, logs "Core dump flash
+    config is corrupted! CRC=... instead of 0x0" and aborts before setup().
+    Zeroed bytes read back as a size of 0: no dump present, boot continues.
+    This mirrors what flashing a real board with erase-before-write achieves,
+    which an emulator has no way to do.
+    """
+    found = coredump_partition(parts)
+    if found is None:
+        return
+    offset, size = found
+    if size <= 0 or offset >= len(image):
+        return
+    end = min(offset + size, len(image))
+    image[offset:end] = b"\x00" * (end - offset)
+
+
 def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
     parts = arduino_parts(sketch_dir)
     # The image must be at least as large as the bootloader header declares:
@@ -210,6 +268,7 @@ def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
         if offset + len(data) > len(image):
             image.extend(b"\xff" * (offset + len(data) - len(image)))
         image[offset : offset + len(data)] = data
+    blank_coredump_region(image, parts)
     return bytes(image)
 
 

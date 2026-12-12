@@ -207,7 +207,20 @@ jobs:
               print(f'{key}={str(value).lower() if isinstance(value, bool) else value}')
           PY
             )
-            arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
+            # Arduino-ESP32 builds with ESP-IDF's core-dump-to-flash enabled and
+            # its init runs before setup(). The merged image assembled below places
+            # only bootloader, partitions, boot_app0 and the app; the coredump
+            # partition every scheme declares stays 0xFF. esp_core_dump_flash then
+            # reports "Core dump flash config is corrupted! CRC=0x7bd5c66f instead
+            # of 0x0" and aborts, so the guest reboot-loops and never reaches
+            # setup(): no pin ever moves and the serial monitor shows no sketch
+            # output. There is nothing to erase in an emulator, so compile the
+            # feature out. build.extra_flags is appended after the board's own
+            # defines, and -D wins over an earlier -D on the same name.
+            ESP32_BUILD_EXTRA_FLAGS="-DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
+            arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
+              --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS}" \
+              --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
             status=${PIPESTATUS[0]}
             if [ "$status" = "0" ]; then
               # The exported parts are not flashable on their own: build the
