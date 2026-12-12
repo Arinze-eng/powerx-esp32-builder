@@ -155,13 +155,21 @@ jobs:
           # A Raspberry Pi program runs on a Linux host, and this runner is
           # one. Executing it here and streaming the output back is what lets
           # a Pi board RUN in the browser without the QEMU guest (which is not
-          # part of this image). Entry point: main.py, else the first non-test
-          # module. A hard timeout keeps a daemon loop from hanging the job.
+          # part of this image). Entry point: main.py (any depth), else
+          # __main__.py, app.py, then the shallowest other module. A hard
+          # timeout keeps a daemon loop from hanging the job.
           ENTRY=''
-          if [ -f /tmp/powerx-source/main.py ]; then
-            ENTRY=/tmp/powerx-source/main.py
-          else
-            ENTRY=$(find /tmp/powerx-source -name '*.py' ! -name 'test_*' ! -name '*_test.py' | sort | head -1)
+          # Prefer main.py/__main__.py at any depth, shallowest first, then any
+          # module. Sorted globally, "app/helper.py" beats "app/main.py", so a
+          # plain `sort | head -1` runs a library module instead of the program.
+          for candidate in main.py __main__.py app.py; do
+            ENTRY=$(find /tmp/powerx-source -name "$candidate" -type f ! -path '*/test/*' ! -name 'test_*' \
+              -printf '%d\t%p\n' 2>/dev/null | sort -n | head -1 | cut -f2-)
+            [ -n "$ENTRY" ] && break
+          done
+          if [ -z "$ENTRY" ]; then
+            ENTRY=$(find /tmp/powerx-source -name '*.py' -type f ! -name 'test_*' ! -name '*_test.py' ! -name 'conftest.py' \
+              -printf '%d\t%p\n' 2>/dev/null | sort -n | head -1 | cut -f2-)
           fi
           if [ -z "$ENTRY" ]; then
             # Nothing ran: no exit status exists, so do not report one.
@@ -176,6 +184,15 @@ jobs:
           # non-zero exit without this guard would stop the step before it
           # records the status and 'ran=true'.
           RUN_STATUS=0
+          # A Pi program imports its siblings by bare name ("import helper");
+          # on a Pi that works because the program's folder is sys.path[0].
+          # `python3 -u path/to/main.py` sets sys.path[0] to path/to, but a
+          # nested root folder (proj/main.py next to proj/helper.py) or a
+          # runner that changes it would break that. Seed PYTHONPATH with the
+          # source tree and the entry's own folder so imports resolve as they
+          # would on the board.
+          ENTRY_DIR=$(dirname "$ENTRY")
+          export PYTHONPATH="/tmp/powerx-source:$ENTRY_DIR${PYTHONPATH:+:$PYTHONPATH}"
           (cd /tmp/powerx-source && timeout 120 python3 -u "$ENTRY") >> /tmp/run.log 2>&1 || RUN_STATUS=$?
           if [ "$RUN_STATUS" -eq 124 ]; then
             echo "Program stopped after 120 s: it did not exit." >> /tmp/run.log

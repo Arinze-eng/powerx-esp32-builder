@@ -64,3 +64,45 @@ def test_decode_failure_cannot_run_pico_setup_or_build() -> None:
     assert "if: always()" in text
     assert "DECODE_OUTCOME" in text
     assert "result.json" in text
+
+
+def test_entry_point_prefers_main_over_a_library_module() -> None:
+    """Regression: the entry point was the first `.py` after a global sort, so a
+    project laid out as app/main.py + app/helper.py ran helper.py (alphabetical
+    winner) and printed nothing — a silent empty serial monitor on the Pi board.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    run_block = text[text.index("- name: Run the program") : text.index("- name: Setup Arduino CLI")]
+    for candidate in ("main.py", "__main__.py", "app.py"):
+        assert candidate in run_block
+    # Depth-ordered, not a global lexicographic sort of full paths.
+    assert "-printf '%d\\t%p\\n'" in run_block
+    assert "sort -n" in run_block
+    # The old global `find | sort | head -1` must be gone.
+    assert "! -name '*_test.py' | sort | head -1" not in run_block
+
+
+def test_entry_point_is_not_a_test_or_conftest_module() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    run_block = text[text.index("- name: Run the program") : text.index("- name: Setup Arduino CLI")]
+    assert "! -name 'test_*'" in run_block
+    assert "! -name '*_test.py'" in run_block
+    assert "! -name 'conftest.py'" in run_block
+
+
+def test_program_imports_resolve_like_on_the_board() -> None:
+    """`import helper` must work for a program in a subfolder: on a Pi the
+    program's own directory is sys.path[0]."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    run_block = text[text.index("- name: Run the program") : text.index("- name: Setup Arduino CLI")]
+    assert 'export PYTHONPATH="/tmp/powerx-source:$ENTRY_DIR' in run_block
+    assert 'ENTRY_DIR=$(dirname "$ENTRY")' in run_block
+
+
+def test_failing_pytest_suite_fails_the_validation_step() -> None:
+    """The test result must reach status=<n>; a `tee` pipeline would otherwise
+    report tee's exit code and let a failing suite pass."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index("- name: Validate Python syntax") : text.index("- name: Run the program")]
+    assert "raise SystemExit(pytest.main(" in step
+    assert "status=${PIPESTATUS[0]}" in step
