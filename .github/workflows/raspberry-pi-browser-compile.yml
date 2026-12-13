@@ -13,7 +13,12 @@ on:
         required: true
         type: string
 
-permissions: {}
+# `contents: read` is required, not cosmetic: the job now checks the repository
+# out to reach shims/ (the RPi.GPIO + gpiozero shims a Pi program imports).
+# With the previous empty mapping, actions/checkout fails on every run. This is
+# the same scope the ESP32 lane declares for the same reason.
+permissions:
+  contents: read
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -23,6 +28,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # The Raspberry Pi lane reads `shims/` from this repository at run time,
+      # so the sources must be present. Without a checkout $GITHUB_WORKSPACE is
+      # empty and the shims silently do nothing: every Pi program would still
+      # die on `import RPi.GPIO`. (The ESP32 lane already checks out, for the
+      # same reason — it runs scripts/esp32_qemu_boot.py.)
+      - name: Check out the builder
+        uses: actions/checkout@v4
+
       - name: Decode request and validate target
         id: decode
         env:
@@ -191,8 +204,19 @@ jobs:
           # runner that changes it would break that. Seed PYTHONPATH with the
           # source tree and the entry's own folder so imports resolve as they
           # would on the board.
+          #
+          # The runner is an Ubuntu host, not a Pi, so `import RPi.GPIO` and
+          # `from gpiozero import LED` — the first line of nearly every Pi
+          # program — died with ModuleNotFoundError and the board showed a
+          # traceback instead of a run. `shims/` supplies both, appended AFTER
+          # the source so a project that vendors its own copy still wins.
           ENTRY_DIR=$(dirname "$ENTRY")
-          export PYTHONPATH="/tmp/powerx-source:$ENTRY_DIR${PYTHONPATH:+:$PYTHONPATH}"
+          SHIM_DIR="$GITHUB_WORKSPACE/shims"
+          export PYTHONPATH="/tmp/powerx-source:$ENTRY_DIR${PYTHONPATH:+:$PYTHONPATH}:$SHIM_DIR"
+          # Pin writes go to their own channel, never to the serial text.
+          GPIO_LOG=/tmp/powerx-gpio.log
+          : > "$GPIO_LOG"
+          export POWERX_GPIO_LOG="$GPIO_LOG"
           (cd /tmp/powerx-source && timeout 120 python3 -u "$ENTRY") >> /tmp/run.log 2>&1 || RUN_STATUS=$?
           if [ "$RUN_STATUS" -eq 124 ]; then
             echo "Program stopped after 120 s: it did not exit." >> /tmp/run.log
@@ -201,6 +225,9 @@ jobs:
           fi
           echo "status=$RUN_STATUS" >> "$GITHUB_OUTPUT"
           echo 'ran=true' >> "$GITHUB_OUTPUT"
+          # Hand the pin trace to the packaging step. The browser applies these
+          # to the canvas; they never appear in the serial text.
+          echo "gpio_log=$GPIO_LOG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Arduino CLI
         if: always() && steps.decode.outcome == 'success' && steps.python.outputs.skip == 'true' && steps.python.outcome == 'success'
@@ -251,6 +278,7 @@ jobs:
           PYTHON_STATUS: ${{ steps.python.outputs.status }}
           RUN_STATUS: ${{ steps.run.outputs.status }}
           RUN_RAN: ${{ steps.run.outputs.ran }}
+          GPIO_LOG: ${{ steps.run.outputs.gpio_log }}
           PICO_OUTCOME: ${{ steps.pico.outcome }}
           PICO_STATUS: ${{ steps.pico.outputs.status }}
           JOB_ID: ${{ inputs.job_id }}
@@ -297,6 +325,34 @@ jobs:
                       result['program_error'] = 'Stopped after 120 s: the program did not exit.'
               elif ran == 'false':
                   result['program_error'] = 'No runnable Python entry point (add a main.py).'
+          # The pin trace the shim wrote to POWERX_GPIO_LOG. This is what lets an
+          # LED wired to GPIO17 light up on the canvas: program_stdout carries
+          # only the program's own print(), so the browser needs the pin writes
+          # as their own channel. A run with no GPIO writes (or an older
+          # builder) yields an empty list, which the caller reads as "nothing
+          # to drive" rather than as a failure.
+          if mode == 'python':
+              gpio_path = (os.environ.get('GPIO_LOG') or '').strip()
+              events = []
+              if gpio_path:
+                  try:
+                      lines = pathlib.Path(gpio_path).read_text(errors='replace').splitlines()
+                  except OSError:
+                      lines = []
+                  # Bounded: a 120 s multiplexed scan can emit far more edges
+                  # than a browser can replay, and the artifact has a size cap.
+                  for raw in lines[-4000:]:
+                      parts = raw.split()
+                      if len(parts) < 3:
+                          continue
+                      try:
+                          at = float(parts[0])
+                          pin = int(parts[2])
+                      except ValueError:
+                          continue
+                      events.append({'at': at, 'op': parts[1], 'pin': pin,
+                                     'args': parts[3:]})
+              result['program_gpio'] = events
           if success and mode == 'arduino':
               bins = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.bin', recursive=True)]
               uf2s = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/**/*.uf2', recursive=True)]

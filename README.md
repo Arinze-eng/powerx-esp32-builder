@@ -32,7 +32,35 @@ PowerX sends a `workflow_dispatch` request to the `main` branch with two string 
 - `job_id`: PowerX's unique action correlation id. It is included in the workflow run name and artifact name.
 - `request_b64`: gzip-compressed, base64-encoded UTF-8 JSON containing `files`, `board_kind`, `board_fqbn`, and `language`.
 
-The Raspberry Pi workflow always uploads a one-file artifact named `raspberry-pi-compile-<job_id>`. The artifact contains `result.json` with `success`, `stdout`, `stderr`, `error`, and, for successful Pico Arduino builds, base64 `binary_content`, `binary_type: "bin"`, and optional `uf2_content`. Linux Python runs add `program_stdout` and `program_exit`.
+The Raspberry Pi workflow always uploads a one-file artifact named `raspberry-pi-compile-<job_id>`. The artifact contains `result.json` with `success`, `stdout`, `stderr`, `error`, and, for successful Pico Arduino builds, base64 `binary_content`, `binary_type: "bin"`, and optional `uf2_content`. Linux Python runs add `program_stdout`, `program_exit`, `program_error`, and `program_gpio`.
+
+### Raspberry Pi GPIO shims
+
+`shims/` holds a pure-Python `RPi.GPIO` and `gpiozero`. The runner is an Ubuntu
+host, not a Raspberry Pi, so neither package is installed there — and since both
+are the first import of nearly every Pi program, every Linux Pi run died on
+`ModuleNotFoundError: No module named 'RPi'` before it could print anything. The
+job now checks the repository out and appends `shims/` to `PYTHONPATH` *after*
+the project source, so a project that vendors a real copy still wins.
+
+Pin writes are not mixed into `program_stdout` (that is the serial monitor and
+must carry only the program's own `print()`). They are appended to the file named
+by `POWERX_GPIO_LOG`, in the same grammar the QEMU guest's injected shim speaks:
+
+```
+<seconds-since-start> GPIO <bcm_pin> <0|1>
+<seconds-since-start> GPIO_SETUP <bcm_pin> <in|out> <pud_up|pud_down|pud_off>
+<seconds-since-start> PWM_START|PWM_CHANGE <bcm_pin> <hz> <duty_pct>
+<seconds-since-start> PWM_STOP <bcm_pin>
+```
+
+The `Package result` step turns those lines into `program_gpio`, a list of
+`{at, op, pin, args}`. PowerX replays them onto the board's pin map, which is what
+lights an LED wired to GPIO17 in the browser.
+
+The shims model pin state, not electronics: there is no live input in a one-shot
+host run, so an unwired button or PIR reads inactive and a `while True` loop runs
+to the 120 s limit rather than being interrupted by a click.
 
 ## PowerX configuration
 
