@@ -90,11 +90,20 @@ APP_OFFSET = 0x10000
 
 # Partition-table record layout, as parsed within the exported partitions .bin:
 # a 16-byte MD5 checksum over the entries, then 32-byte records from offset 16.
-# (0x8000 is where the whole table sits in flash, not within this file.) Each
-# record opens with magic 0xEB5B, stored little-endian, so bytes 5B EB.
+# Constants from esp-idf components/partition_table/gen_esp32part.py:
+# MAGIC_BYTES = b'\xaa\x50' and STRUCT_FORMAT = '<2sBBLL16sL', so a record opens
+# with the bytes AA 50 (little-endian 0x50AA), type at byte 2, subtype at byte 3,
+# offset at bytes 4-7, size at bytes 8-11 and the 16-byte label at bytes 12-27.
+# The entry list ends at the 0xEBEB end marker or the first erased 0xFFFF slot.
+# (0x8000 is where the whole table sits in flash, not within this file.)
 PARTITION_RECORDS_AT = 16
+PARTITION_ENTRY_BYTES = 32
+PARTITION_MAGIC = 0x50AA
+PARTITION_STOP_MAGICS = (0xEBEB, 0xFFFF)
 PARTITION_TYPE_DATA = 0x01
 PARTITION_SUBTYPE_COREDUMP = 0x03
+PARTITION_LABEL_AT = 12
+PARTITION_LABEL_LEN = 16
 
 # Flash sizes QEMU is asked for, smallest first. The image is padded up.
 FLASH_SIZES_MIB = (4, 8, 16)
@@ -201,26 +210,72 @@ def coredump_partition(parts: dict[str, pathlib.Path]) -> tuple[int, int] | None
 
     Every arduino-esp32 partition CSV reserves one. Reading it from the built
     table rather than hard-coding an offset keeps this correct across schemes
-    and flash sizes.
+    and flash sizes. The table's first 16 bytes are an MD5 over the entries, so
+    the records start at 16.
     """
     try:
         table = parts["partitions"].read_bytes()
     except OSError:
         return None
-    for pos in range(PARTITION_RECORDS_AT, len(table) - 31, 32):
-        entry = table[pos : pos + 32]
-        if entry == b"\xff" * 32:
+    for pos in range(PARTITION_RECORDS_AT,
+                     len(table) - (PARTITION_ENTRY_BYTES - 1),
+                     PARTITION_ENTRY_BYTES):
+        entry = table[pos : pos + PARTITION_ENTRY_BYTES]
+        if entry == b"\xff" * PARTITION_ENTRY_BYTES:
             break
-        # struct.unpack_from reads the magic little-endian, so 0xEB5B.
-        if struct.unpack_from("<H", entry, 0)[0] != 0xEB5B:
+        # gen_esp32part.py MAGIC_BYTES b'\xaa\x50' -> little-endian 0x50AA.
+        magic = struct.unpack_from("<H", entry, 0)[0]
+        if magic in PARTITION_STOP_MAGICS:
+            break
+        if magic != PARTITION_MAGIC:
             continue
         kind, subtype = entry[2], entry[3]
-        offset, size = struct.unpack_from("<II", entry, 8)
-        label = entry[16:32].split(b"\x00", 1)[0].decode("utf-8", "replace")
+        # STRUCT_FORMAT '<2sBBLL16sL': offset follows the two L fields after the
+        # magic, so bytes 4-7 and 8-11; the label is bytes 12-27.
+        offset, size = struct.unpack_from("<II", entry, 4)
+        label = entry[PARTITION_LABEL_AT : PARTITION_LABEL_AT + PARTITION_LABEL_LEN]
+        label = label.split(b"\x00", 1)[0].decode("utf-8", "replace")
         # ESP_PARTITION_TYPE_DATA (0x01) with the coredump subtype (0x03).
         if kind == PARTITION_TYPE_DATA and (subtype == PARTITION_SUBTYPE_COREDUMP or label == "coredump"):
             return offset, size
     return None
+
+
+def blank_coredump_at_offset(image: bytearray, offset: int, size: int) -> None:
+    """Zero a known coredump region. See blank_coredump_region for why."""
+    if size <= 0 or offset < PARTITION_TABLE_OFFSET or offset >= len(image):
+        return
+    end = min(offset + size, len(image))
+    image[offset:end] = b"\x00" * (end - offset)
+
+
+def blank_coredump_in_table(image: bytearray, table_at: int) -> None:
+    """Zero the coredump partition of an assembled image holding its table.
+
+    Used for a merged ESP-IDF image, where the partition table is already
+    embedded rather than a separate exported file.
+    """
+    table = image[table_at : table_at + PARTITION_TABLE_OFFSET]
+    if len(table) < PARTITION_RECORDS_AT + PARTITION_ENTRY_BYTES:
+        return
+    if struct.unpack_from("<H", table, PARTITION_RECORDS_AT)[0] != PARTITION_MAGIC:
+        return
+    for pos in range(PARTITION_RECORDS_AT,
+                     len(table) - (PARTITION_ENTRY_BYTES - 1),
+                     PARTITION_ENTRY_BYTES):
+        entry = table[pos : pos + PARTITION_ENTRY_BYTES]
+        magic = struct.unpack_from("<H", entry, 0)[0]
+        if magic in PARTITION_STOP_MAGICS:
+            break
+        if magic != PARTITION_MAGIC:
+            continue
+        kind, subtype = entry[2], entry[3]
+        offset, size = struct.unpack_from("<II", entry, 4)
+        label = entry[PARTITION_LABEL_AT : PARTITION_LABEL_AT + PARTITION_LABEL_LEN]
+        label = label.split(b"\x00", 1)[0].decode("utf-8", "replace")
+        if kind == PARTITION_TYPE_DATA and (subtype == PARTITION_SUBTYPE_COREDUMP or label == "coredump"):
+            blank_coredump_at_offset(image, offset, size)
+            return
 
 
 def blank_coredump_region(image: bytearray, parts: dict[str, pathlib.Path]) -> None:
@@ -239,13 +294,10 @@ def blank_coredump_region(image: bytearray, parts: dict[str, pathlib.Path]) -> N
     if found is None:
         return
     offset, size = found
-    if size <= 0 or offset >= len(image):
-        return
-    end = min(offset + size, len(image))
-    image[offset:end] = b"\x00" * (end - offset)
+    blank_coredump_at_offset(image, offset, size)
 
 
-def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
+def arduino_flash_image(sketch_dir: pathlib.Path, chip: str, erase_coredump: bool = True) -> bytes:
     parts = arduino_parts(sketch_dir)
     # The image must be at least as large as the bootloader header declares:
     # QEMU's flash probe compares the attached drive with that declaration and
@@ -268,25 +320,29 @@ def arduino_flash_image(sketch_dir: pathlib.Path, chip: str) -> bytes:
         if offset + len(data) > len(image):
             image.extend(b"\xff" * (offset + len(data) - len(image)))
         image[offset : offset + len(data)] = data
-    blank_coredump_region(image, parts)
+    if erase_coredump:
+        blank_coredump_region(image, parts)
     return bytes(image)
 
 
 def assemble_arduino_image(sketch_dir: pathlib.Path, fqbn: str) -> bytes:
-    """The flash image the simulator loads, trimmed the way the backend
-    trims its local compile: trailing erased bytes are dropped, but never
-    anything inside the application, and never below the flash size the
-    bootloader header declares (a smaller drive fails QEMU's flash probe).
-    Padding back to a power-of-2 flash size is done by whoever loads it
-    (see padded_flash)."""
+    """The flash image the simulator loads.
+
+    Trimmed the way the backend trims its own local compile (issue #101):
+    trailing erased bytes are dropped, but never anything inside the
+    application. The declared flash size is deliberately NOT used as a floor
+    here — the loader re-pads to it (backend
+    app/services/esp32_flash_image.pad_to_flash_size), and keeping a full 4 MB
+    image in the artifact costs a ~5.6 MB base64 payload that proxies buffer-fail
+    with "No response from server".
+
+    The core-dump partition is left erased for the same reason: zeroing it here
+    would pin the trimmed length to its end. The loader blanks it instead.
+    """
     chip = chip_for_fqbn(fqbn)
-    image = arduino_flash_image(sketch_dir, chip)
+    image = arduino_flash_image(sketch_dir, chip, erase_coredump=False)
     app_size = arduino_parts(sketch_dir)["app"].stat().st_size
-    keep = max(
-        len(image.rstrip(b"\xff")),
-        APP_OFFSET + app_size,
-        declared_flash_bytes_in_image(image),
-    )
+    keep = max(len(image.rstrip(b"\xff")), APP_OFFSET + app_size)
     return image[:keep]
 
 
@@ -419,7 +475,13 @@ def boot_image(
             raise BootError(f"{chip} has no QEMU machine in {QEMU_RUNNER_NAME}; not booted")
         arch, _ = QEMU_MACHINES[chip]
         if mode == "espidf":
-            image = merged_bin.read_bytes()
+            image = bytearray(merged_bin.read_bytes())
+            # An ESP-IDF project's own sdkconfig decides whether the core-dump
+            # path is compiled in; this lane does not carry the app repo's
+            # sdkconfig.defaults. Erase the partition the table reserves so a
+            # guest that does check it reads "no dump" instead of aborting.
+            blank_coredump_in_table(image, PARTITION_TABLE_OFFSET)
+            image = bytes(image)
         else:
             image = arduino_flash_image(sketch_dir, chip)
         image = padded_flash(image)

@@ -210,11 +210,29 @@ def test_sixteen_megabyte_build_is_not_attached_as_a_4_mb_drive(tmp_path, monkey
     assert len(image) == 16 * boot.MIB
 
 
-def test_assembled_image_is_never_below_the_declared_flash_size(tmp_path, monkeypatch) -> None:
+def test_assembled_image_is_trimmed_and_padding_restores_the_declared_size(tmp_path, monkeypatch) -> None:
+    """Regression: an 8 MB build on a 4 MB drive made QEMU's flash probe fail
+    with "Detected size(4096k) smaller than ... header(8192k)" and abort in
+    do_core_init (startup.c:328) before setup() ran.
+
+    The guarantee is that the drive QEMU attaches is at least the declared size.
+    It does not have to live in the shipped artifact: a full 8 MB image is a
+    ~11 MB base64 payload, which is what the proxy buffer-fails on (powerx issue
+    #101). Every loader pads (backend
+    app/services/esp32_flash_image.pad_to_flash_size, and padded_flash here), so
+    assemble trims and the declaration in the bootloader header is what carries
+    the requirement.
+    """
+    import base64
     _fake_build_with_declared_flash(tmp_path, 8)
     monkeypatch.setattr(boot, "find_boot_app0", lambda: None)
     image = boot.assemble_arduino_image(tmp_path, "esp32:esp32:esp32")
-    assert len(image) >= 8 * boot.MIB
+    assert image[0x1000] == 0xE9 and image[0x1003] >> 4 == 3
+    assert len(image.rstrip(b"\xff")) == len(image), "shipped tail must be trimmed"
+    # The declaration survives the trim, so whoever pads can honour it.
+    assert boot.declared_flash_bytes_in_image(image) == 8 * boot.MIB
+    assert len(boot.padded_flash(image)) == 8 * boot.MIB
+    assert len(base64.b64encode(image)) < boot.MIB
 
 
 def test_padded_flash_honours_a_declaration_in_the_image_bytes() -> None:
