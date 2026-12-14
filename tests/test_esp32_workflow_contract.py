@@ -64,3 +64,15 @@ def test_arduino_build_assembles_a_flashable_image_before_packaging() -> None:
     assemble_block = text[compile_step:package]
     assert 'if [ "$status" = "0" ]; then' in assemble_block
     assert "status=${PIPESTATUS[0]}" in assemble_block[assemble_block.index("--assemble-only") :]
+
+
+def test_root_sketch_is_renamed_to_the_single_ino_the_builder_compiles() -> None:
+    """This workflow is THE canonical copy: powerx keeps no mirror.
+
+    The pins moved here from powerx's stale-mirror test when that mirror was
+    deleted (2026-12-14). Flash-part offsets (0x1000/0x8000/0x10000) are no
+    longer YAML strings at all — assembly lives in scripts/esp32_qemu_boot.py
+    and is covered by tests/test_esp32_qemu_boot.py directly.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "root_sketches[0].rename(sketch / 'powerx-sketch.ino')" in text
