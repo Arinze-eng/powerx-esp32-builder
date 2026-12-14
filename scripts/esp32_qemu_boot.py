@@ -167,10 +167,18 @@ PX_PULL_RE = re.compile(r"\bPX\s+PULL\s+(\d{1,2})\s+(up|down|off)\b", re.IGNOREC
 PX_TONE_RE = re.compile(r"\bPX\s+TONE\s+(\d{1,2})\s+(\d+)\b", re.IGNORECASE)
 # Analog voltage: "PX ANALOG <pin> <mv>" — drives ADC display (0-3300 mV).
 PX_ANALOG_RE = re.compile(r"\bPX\s+ANALOG\s+(\d{1,2})\s+(\d+)\b", re.IGNORECASE)
+# Display: "PX DISP <addr> <hexbyte>..." — replays SSD1306 command/data bytes
+# through the real VirtualSSD1306.writeByte path on the frontend, so the OLED
+# shows exactly what the sketch drew. addr is 7-bit (e.g. 60 for 0x3C); a byte
+# prefixed with 'c'/'C' is a command, otherwise data (matches U8g2's DC line).
+PX_DISP_RE = re.compile(
+    r"\bPX\s+DISP\s+(\d{1,3}|0[xX][0-9a-fA-F]{1,2})\s+([0-9a-fA-FcCdD ]+?)\s*$"
+)
 PX_PULL_WORDS = {"up": "pud_up", "down": "pud_down", "off": "pud_off"}
 PX_MAX_PIN = 48
 PX_MAX_DUTY = 100.0
 PX_MAX_MILLIVOLTS = 3300  # ESP32 ADC full-scale
+PX_MAX_DISP_BYTES = 512   # one GDDRAM page-ish chunk; bounds transcript size
 # "pin 2 high" / "gpio13=1" / "io 4 low" — an explicit number beside a level word.
 PIN_LEVEL_RE = re.compile(
     r"\b(?:pin|gpio|io)\s*(\d{1,2})\b[^\n]*?"
@@ -504,8 +512,37 @@ def missing_shared_libraries(binary: pathlib.Path) -> list[str]:
     return [line.split("=>")[0].strip() for line in result.stdout.splitlines() if "not found" in line]
 
 
+def _parse_disp_bytes(token_blob: str) -> list[int] | None:
+    """Parse 'PX DISP' byte tokens into a byte list. Each token is a 2-hex-digit
+    value optionally prefixed with c/C (command) or d/D (data). Returns None on
+    any malformed token so a bad line yields no event rather than garbage bytes."""
+    tokens = token_blob.split()
+    if not tokens or len(tokens) > PX_MAX_DISP_BYTES:
+        return None
+    out: list[int] = []
+    for tok in tokens:
+        # Strip a leading DC marker; the frontend re-derives command/data from it.
+        low = tok.lower()
+        if low[:1] in ("c", "d"):
+            hexpart = tok[1:]
+        else:
+            hexpart = tok
+        if not hexpart or len(hexpart) > 2 or not all(ch in "0123456789abcdefABCDEF" for ch in hexpart):
+            return None
+        out.append(int(hexpart, 16))
+    return out
+
+
+def _px_disp_addr(raw: str) -> int:
+    return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+
+
 def _px_event(line: str) -> tuple[str, int, object] | None:
-    """Parse one PX-protocol line. Wins over the fuzzy patterns; consumes it."""
+    """Parse one PX-protocol line. Wins over the fuzzy patterns; consumes it.
+
+    Returns (kind, addr_or_pin, value). For 'disp', value is a list of ints where
+    each int packs the DC bit (>=256 means command) with the byte (byte & 0xff).
+    """
     match = PX_GPIO_RE.search(line)
     if match:
         pin = int(match.group(1))
@@ -537,6 +574,30 @@ def _px_event(line: str) -> tuple[str, int, object] | None:
         pin, mv = int(match.group(1)), int(match.group(2))
         if pin <= PX_MAX_PIN and 0 <= mv <= PX_MAX_MILLIVOLTS:
             return ("analog", pin, mv)
+        return None
+    # Display: "PX DISP <addr> <bytes>" — replays SSD1306 writes on the frontend.
+    # A 'c'-prefixed token is the I2C control byte; plain/d-prefixed tokens are
+    # payload. We keep them as raw 8-bit values but mark the control byte with the
+    # 0x100 bit so the frontend can feed writeByte in the exact bus order.
+    match = PX_DISP_RE.search(line)
+    if match:
+        try:
+            addr = _px_disp_addr(match.group(1)) & 0x7F
+            raw_tokens = match.group(2)
+        except ValueError:
+            return None
+        parsed = _parse_disp_bytes(raw_tokens)
+        if parsed:
+            packed: list[int] = []
+            for tok in raw_tokens.split():
+                low = tok.lower()
+                is_ctrl = low[:1] == "c"
+                hexpart = tok[1:] if low[:1] in ("c", "d") else tok
+                val = int(hexpart, 16) & 0xFF
+                if is_ctrl:
+                    val |= 0x100
+                packed.append(val)
+            return ("disp", addr, packed)
     return None
 
 
@@ -606,9 +667,12 @@ def gpio_events_from_serial(text: str) -> list[dict]:
             if kind == "pull":
                 events.append({"at": at, "op": "GPIO_SETUP", "pin": pin,
                                "args": ["in", value]})
-            else:  # analog
+            elif kind == "analog":
                 events.append({"at": at, "op": "ANALOG_VOLTAGE", "pin": pin,
                                "args": [str(value)]})
+            else:  # disp — value is a packed byte list (0x100 bit = command)
+                events.append({"at": at, "op": "I2C_DISP", "pin": pin,
+                               "args": [str(b) for b in value]})
     if len(events) > MAX_GPIO_EVENTS:
         tail_events: dict[int, dict] = {}
         for event in events[MAX_GPIO_EVENTS:]:

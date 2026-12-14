@@ -370,3 +370,32 @@ def test_px_analog_line_becomes_analog_voltage_event() -> None:
 def test_px_analog_rejects_out_of_range_mv() -> None:
     # ESP32 ADC full-scale is 3300 mV; higher readings are dropped.
     assert boot.gpio_events_from_serial("PX ANALOG 36 4000") == []
+
+
+def test_px_disp_control_byte_is_flagged() -> None:
+    # "PX DISP 60 cAE" -> addr 0x3C (60), a control byte flagged with 0x100.
+    events = boot.gpio_events_from_serial("PX DISP 60 cAE")
+    assert [(e["op"], e["pin"], e["args"]) for e in events] == [
+        ("I2C_DISP", 60, ["430"]),   # 0xAE | 0x100 == 430
+    ]
+
+
+def test_px_disp_ctrl_then_data_in_bus_order() -> None:
+    # A control byte (c-prefixed) then plain payload bytes, kept in order; only
+    # the control byte carries the 0x100 flag, payload stays raw 8-bit.
+    events = boot.gpio_events_from_serial("PX DISP 0x3C c00 42 FF")
+    op, addr, args = events[0]["op"], events[0]["pin"], events[0]["args"]
+    assert op == "I2C_DISP" and addr == 60
+    # ctrl 0x00 -> 0x100 (256); 42 and FF are data (66, 255).
+    assert args == ["256", "66", "255"]
+
+
+def test_px_disp_rejects_malformed_bytes() -> None:
+    # A non-hex token anywhere drops the whole line (no partial garbage).
+    assert boot.gpio_events_from_serial("PX DISP 60 ZZ") == []
+    assert boot.gpio_events_from_serial("PX DISP 60") == []
+
+
+def test_px_disp_caps_byte_count() -> None:
+    big = "PX DISP 60 " + " ".join(["AB"] * (boot.PX_MAX_DISP_BYTES + 10))
+    assert boot.gpio_events_from_serial(big) == []
