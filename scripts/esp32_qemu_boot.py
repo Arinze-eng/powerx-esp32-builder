@@ -132,13 +132,24 @@ MIB = 1024 * 1024
 # which silently empties the serial capture. So the pins come from what the guest
 # already prints instead, needing no emulator change at all.
 #
-# Two shapes are accepted, and both name a level explicitly:
-#   "pin 2 high" / "GPIO13=1" / "led off on pin 26"  -> that pin
-#   "LED ON" / "relay off"                           -> the board's own LED
+# Two shapes are accepted:
+#   1. The PX protocol (preferred): the sketch prints its own pin writes.
+#        "PX GPIO 26 1"      -> GPIO on pin 26, high
+#        "PX PWM 25 40"      -> PWM on pin 25 at 40 % duty (1 kHz)
+#        "PX PULL 4 up"      -> INPUT_PULLUP-style pull on pin 4
+#      Lines matching one of the PX_*_RE patterns are parsed first and consume
+#      the line: a structured event always beats a fuzzy reading of the same
+#      sentence.
+#   2. Prose heuristics, for sketches that predate the protocol:
+#        "pin 2 high" / "GPIO13=1" / "led off on pin 26"  -> that pin
+#        "LED ON" / "fan 2 off"                           -> BUILTIN_LED_PIN
 # The second case matters because it is what a stock Blink prints, and a sketch
 # that says "LED ON" while the LED stays dark reads as a broken simulator. With no
 # pin in the line the event is emitted for BUILTIN_LED_PIN (GPIO2, the DevKit v1
-# onboard LED) and the frontend remaps it to the board's real onboard pin.
+# onboard LED) and the frontend remaps it to the board's real onboard pin. A bare
+# gadget word carries no pin number, so the number in "fan 2 on" is a device
+# ordinal, not a pin — it maps to BUILTIN_LED_PIN like any other unpinned word.
+# Sketches that drive another pin must say so ("fan 2 on pin 25").
 # Anything ambiguous yields no events rather than a guessed one: a wrong edge is
 # worse than a dark board.
 PIN_WORD_LEVELS = {
@@ -146,6 +157,15 @@ PIN_WORD_LEVELS = {
     "off": False, "clear": False, "0": False, "false": False,
 }
 BUILTIN_LED_PIN = 2
+# PX protocol lines. Pin bounds match the frontend validator (0-48, ESP32-S3).
+# PWM duty is a percentage, 0-100; the replay treats the frequency as 1 kHz
+# (Arduino-ESP32 analogWrite's default) unless a future macro prints one.
+PX_GPIO_RE = re.compile(r"\bPX\s+GPIO\s+(\d{1,2})\s+([01])\b", re.IGNORECASE)
+PX_PWM_RE = re.compile(r"\bPX\s+PWM\s+(\d{1,2})\s+(\d{1,3}(?:\.\d+)?)\b", re.IGNORECASE)
+PX_PULL_RE = re.compile(r"\bPX\s+PULL\s+(\d{1,2})\s+(up|down|off)\b", re.IGNORECASE)
+PX_PULL_WORDS = {"up": "pud_up", "down": "pud_down", "off": "pud_off"}
+PX_MAX_PIN = 48
+PX_MAX_DUTY = 100.0
 # "pin 2 high" / "gpio13=1" / "io 4 low" — an explicit number beside a level word.
 PIN_LEVEL_RE = re.compile(
     r"\b(?:pin|gpio|io)\s*(\d{1,2})\b[^\n]*?"
@@ -155,10 +175,16 @@ PIN_LEVEL_RE = re.compile(
     re.IGNORECASE,
 )
 # A level word with no pin at all, but only next to something a board drives.
+# Bare gadget words carry no pin number, so they can only ever map to
+# BUILTIN_LED_PIN — this is why the PX protocol above is the documented way.
+ACTUATOR_WORDS = (
+    "led|relay|lamp|light|bulb|motor|buzzer|fan|compressor|heater|cooler|pump|"
+    "valve|ac|air.?conditioner|hvac|blower|sprinkler|solenoid|servo|stirrer|"
+    "humidifier|dehumidifier|alarm|siren|door|lock|shutter|conveyor"
+)
 LED_WORD_RE = re.compile(
-    r"\b(led|relay|lamp|light|bulb|motor|buzzer)\b[^\n]*?"
-    r"\b(on|off|high|low|set|clear)\b"
-    r"|\b(on|off|high|low)\b[^\n]*?\b(led|relay|lamp|light|bulb)\b",
+    rf"\b({ACTUATOR_WORDS})\b[^\n]*?\b(on|off|high|low|set|clear)\b"
+    rf"|\b(on|off|high|low)\b[^\n]*?\b({ACTUATOR_WORDS})\b",
     re.IGNORECASE,
 )
 MAX_GPIO_EVENTS = 400
@@ -473,6 +499,28 @@ def missing_shared_libraries(binary: pathlib.Path) -> list[str]:
     return [line.split("=>")[0].strip() for line in result.stdout.splitlines() if "not found" in line]
 
 
+def _px_event(line: str) -> tuple[str, int, object] | None:
+    """Parse one PX-protocol line. Wins over the fuzzy patterns; consumes it."""
+    match = PX_GPIO_RE.search(line)
+    if match:
+        pin = int(match.group(1))
+        if pin <= PX_MAX_PIN:
+            return ("gpio", pin, match.group(2) == "1")
+        return None
+    match = PX_PWM_RE.search(line)
+    if match:
+        pin, duty = int(match.group(1)), float(match.group(2))
+        if pin <= PX_MAX_PIN and 0.0 <= duty <= PX_MAX_DUTY:
+            return ("pwm", pin, duty)
+        return None
+    match = PX_PULL_RE.search(line)
+    if match:
+        pin = int(match.group(1))
+        if pin <= PX_MAX_PIN:
+            return ("pull", pin, PX_PULL_WORDS[match.group(2).lower()])
+    return None
+
+
 def gpio_events_from_serial(text: str) -> list[dict]:
     """Recover pin edges from the sketch's own serial lines.
 
@@ -480,12 +528,20 @@ def gpio_events_from_serial(text: str) -> list[dict]:
     frontend replays both boards through one scheduler. `at` spreads the matched
     lines evenly over a short window: the log carries no timestamps, and a replay
     only needs the edges ordered and spaced for a blink to read as a blink.
+
+    PX-protocol lines ("PX GPIO 26 1", "PX PWM 25 40", "PX PULL 4 up") are parsed
+    first and skip the fuzzy patterns entirely. Everything else falls back to
+    PIN_LEVEL_RE / LED_WORD_RE prose matching.
     """
     if not text:
         return []
     lines = text.splitlines()
-    found: list[tuple[int, bool]] = []
+    found: list[tuple[str, int, object]] = []
     for index, line in enumerate(lines):
+        structured = _px_event(line)
+        if structured is not None:
+            found.append(structured)
+            continue
         match = PIN_LEVEL_RE.search(line)
         if match:
             # Alternative 1 is "pin <n> ... <level>", alternative 2 the reverse, so
@@ -494,26 +550,38 @@ def gpio_events_from_serial(text: str) -> list[dict]:
                            else (match.group(4), match.group(3)))
             pin = int(number) if number and number.isdigit() else -1
             key = word.lower() if word else ""
-            if 0 <= pin <= 40 and key in PIN_WORD_LEVELS:
-                found.append((pin, PIN_WORD_LEVELS[key]))
+            if 0 <= pin <= 48 and key in PIN_WORD_LEVELS:
+                found.append(("gpio", pin, PIN_WORD_LEVELS[key]))
                 continue
         # No pin named: only treat it as the onboard LED when the line clearly
-        # drives one, so ordinary prose ("connection lost") stays silent.
+        # drives one, so ordinary prose ("connection lost") stays silent. A bare
+        # gadget word carries no usable pin number — device ordinals in "fan 2"
+        # are not pins — so these can only map to BUILTIN_LED_PIN.
         if LED_WORD_RE.search(line):
             tail = re.search(r"\b(on|off|high|low|set|clear)\b", line, re.IGNORECASE)
             if tail and tail.group(1).lower() in PIN_WORD_LEVELS:
-                found.append((BUILTIN_LED_PIN, PIN_WORD_LEVELS[tail.group(1).lower()]))
+                found.append(("gpio", BUILTIN_LED_PIN, PIN_WORD_LEVELS[tail.group(1).lower()]))
     if not found:
         return []
     events: list[dict] = []
-    previous: dict[int, bool] = {}
+    previous: dict[tuple[str, int], object] = {}
     span = float(len(found))
-    for order, (pin, level) in enumerate(found):
-        if previous.get(pin) == level:
+    for order, (kind, pin, value) in enumerate(found):
+        # Consecutive writes of the same state are noise; keep only edges.
+        if previous.get((kind, pin)) == value:
             continue
-        previous[pin] = level
-        events.append({"at": round(order / span * 10.0, 3), "op": "GPIO", "pin": pin,
-                       "args": ["1" if level else "0"]})
+        previous[(kind, pin)] = value
+        at = round(order / span * 10.0, 3)
+        if kind == "gpio":
+            events.append({"at": at, "op": "GPIO", "pin": pin,
+                           "args": ["1" if value else "0"]})
+        elif kind == "pwm":
+            duty = str(int(value)) if float(value).is_integer() else str(value)
+            events.append({"at": at, "op": "PWM_CHANGE", "pin": pin,
+                           "args": ["1000", duty]})
+        else:
+            events.append({"at": at, "op": "GPIO_SETUP", "pin": pin,
+                           "args": ["in", value]})
     if len(events) > MAX_GPIO_EVENTS:
         tail_events: dict[int, dict] = {}
         for event in events[MAX_GPIO_EVENTS:]:

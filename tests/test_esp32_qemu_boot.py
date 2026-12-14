@@ -268,3 +268,86 @@ def test_real_arduino_sketch_boots_in_qemu(tmp_path) -> None:
     assert outcome["program_runner"] == boot.QEMU_RUNNER_NAME
     assert "POWERX_QEMU_SETUP_OK" in outcome["program_stdout"]
     assert "Adding SPI flash device" not in outcome["program_stdout"]
+
+
+# ── gpio_events_from_serial: PX protocol + prose heuristics ─────────────────
+
+
+def _gpio_only(events):
+    return [(e["pin"], e["args"][0]) for e in events if e["op"] == "GPIO"]
+
+
+def test_px_gpio_line_emits_structured_event() -> None:
+    events = boot.gpio_events_from_serial("PX GPIO 26 1\nPX GPIO 26 0")
+    assert _gpio_only(events) == [(26, "1"), (26, "0")]
+    assert all(0.0 <= e["at"] <= 10.0 for e in events)
+    assert [e["at"] for e in events] == sorted(e["at"] for e in events)
+
+
+def test_px_lines_take_precedence_over_prose() -> None:
+    # The same line contains "LED ... ON" prose and a PX event: only the
+    # structured event may survive, and only for the named pin.
+    events = boot.gpio_events_from_serial("Set LED ON then PX GPIO 26 0")
+    assert _gpio_only(events) == [(26, "0")]
+
+
+def test_px_pwm_line_becomes_pwm_change_event() -> None:
+    events = boot.gpio_events_from_serial("PX PWM 25 40\nPX PWM 25 80")
+    assert [(e["op"], e["pin"], e["args"]) for e in events] == [
+        ("PWM_CHANGE", 25, ["1000", "40"]),
+        ("PWM_CHANGE", 25, ["1000", "80"]),
+    ]
+
+
+def test_px_pwm_rejects_out_of_range_duty() -> None:
+    assert boot.gpio_events_from_serial("PX PWM 25 101") == []
+
+
+def test_px_pull_line_becomes_gpio_setup_event() -> None:
+    events = boot.gpio_events_from_serial("PX PULL 4 up")
+    assert [(e["op"], e["pin"], e["args"]) for e in events] == [
+        ("GPIO_SETUP", 4, ["in", "pud_up"]),
+    ]
+
+
+def test_px_pin_bounds_match_the_frontend_validator() -> None:
+    assert _gpio_only(boot.gpio_events_from_serial("PX GPIO 48 1")) == [(48, "1")]
+    assert boot.gpio_events_from_serial("PX GPIO 99 1") == []
+
+
+def test_widened_actuator_words_map_to_the_builtin_led() -> None:
+    # Bare gadget words carry no pin number, so they can only ever name
+    # BUILTIN_LED_PIN. This is documented, not a bug to chase.
+    for line, level in (("Fan ON", "1"), ("Heater off", "0"),
+                        ("Compressor is ON", "1"), ("close the valve? no", None)):
+        events = _gpio_only(boot.gpio_events_from_serial(line))
+        if level is None:
+            assert events == [], line
+        else:
+            assert events == [(boot.BUILTIN_LED_PIN, level)], line
+
+
+def test_numbered_devices_do_not_become_pin_numbers() -> None:
+    # "fan 2" is a device ordinal; without a real pin name the event still
+    # goes to BUILTIN_LED_PIN, and with "pin 25" it goes to 25.
+    assert _gpio_only(boot.gpio_events_from_serial("fan 2 on")) == [(boot.BUILTIN_LED_PIN, "1")]
+    assert _gpio_only(boot.gpio_events_from_serial("fan 2 on pin 25")) == [(25, "1")]
+
+
+def test_blink_transcript_produces_alternating_edges() -> None:
+    lines = []
+    for _ in range(10):
+        lines += ["LED ON", "LED OFF"]
+    events = _gpio_only(boot.gpio_events_from_serial("\n".join(lines)))
+    assert events == [(boot.BUILTIN_LED_PIN, "1"), (boot.BUILTIN_LED_PIN, "0")] * 10
+
+
+def test_consecutive_same_state_is_deduplicated() -> None:
+    assert _gpio_only(boot.gpio_events_from_serial("PX GPIO 2 1\nPX GPIO 2 1\nPX GPIO 2 1")) == \
+        [(2, "1")]
+
+
+def test_sensor_prose_stays_silent() -> None:
+    for line in ("Sensor: 24.5 C", "DHT22 reading 61%", "connection lost",
+                 "booting app", "uptime 12000 ms"):
+        assert boot.gpio_events_from_serial(line) == [], line
