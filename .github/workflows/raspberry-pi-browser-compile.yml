@@ -217,9 +217,9 @@ jobs:
           GPIO_LOG=/tmp/powerx-gpio.log
           : > "$GPIO_LOG"
           export POWERX_GPIO_LOG="$GPIO_LOG"
-          (cd /tmp/powerx-source && timeout 20 python3 -u "$ENTRY") >> /tmp/run.log 2>&1 || RUN_STATUS=$?
+          (cd /tmp/powerx-source && timeout 5 python3 -u "$ENTRY") >> /tmp/run.log 2>&1 || RUN_STATUS=$?
           if [ "$RUN_STATUS" -eq 124 ]; then
-            echo "Program stopped after 20 s: it did not exit." >> /tmp/run.log
+            echo "Program stopped after 5 s: it did not exit." >> /tmp/run.log
           elif [ "$RUN_STATUS" -ne 0 ]; then
             echo "Program exited with status $RUN_STATUS." >> /tmp/run.log
           fi
@@ -322,7 +322,7 @@ jobs:
                   result['program_exit'] = code
                   result['program_runner'] = 'github-actions-linux-python3'
                   if code == 124:
-                      result['program_error'] = 'Stopped after 20 s: the program did not exit.'
+                      result['program_error'] = 'Stopped after 5 s: the program did not exit.'
               elif ran == 'false':
                   result['program_error'] = 'No runnable Python entry point (add a main.py).'
           # The pin trace the shim wrote to POWERX_GPIO_LOG. This is what lets an
@@ -339,7 +339,7 @@ jobs:
                       lines = pathlib.Path(gpio_path).read_text(errors='replace').splitlines()
                   except OSError:
                       lines = []
-                  # Bounded: a 20 s multiplexed scan can emit far more edges
+                  # Bounded: a 5 s multiplexed scan can still emit many edges
                   # than a browser can replay, and the artifact has a size cap.
                   for raw in lines[-4000:]:
                       parts = raw.split()
