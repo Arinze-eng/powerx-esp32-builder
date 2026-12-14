@@ -108,7 +108,8 @@ def test_main_writes_json_with_program_keys(tmp_path, monkeypatch, capsys) -> No
     )
     assert code == 0
     data = json.loads(out.read_text())
-    assert set(data) == {"program_runner", "program_stdout", "program_exit", "program_error"}
+    assert set(data) == {"program_runner", "program_stdout", "program_exit", "program_error",
+                         "program_gpio"}
 
 
 def test_assembled_image_keeps_app_and_drops_trailing_erased_bytes(tmp_path, monkeypatch) -> None:

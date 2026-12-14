@@ -47,7 +47,8 @@ def test_qemu_runtime_libraries_are_installed_before_boot() -> None:
 def test_package_step_returns_serial_output_keys() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "/tmp/qemu-boot.json" in text
-    for key in ("program_runner", "program_stdout", "program_exit", "program_error"):
+    for key in ("program_runner", "program_stdout", "program_exit", "program_error",
+                "program_gpio"):
         assert f"'{key}'" in text
 
 

@@ -35,9 +35,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
+import socket
 import struct
 import subprocess
+import time
 import sys
 import tarfile
 import urllib.request
@@ -117,6 +120,39 @@ OUTPUT_LIMIT = 60000
 # QEMU prints these on stdout before the guest runs; they are not board output.
 QEMU_INFO_PREFIXES = ("Adding SPI flash device",)
 MIB = 1024 * 1024
+
+# ── GPIO capture ────────────────────────────────────────────────────────────
+# The browser has no QEMU of its own on this lane, so a sketch's pin writes have
+# to be recorded here or every LED on the canvas stays dark while the serial
+# monitor happily prints "LED ON". Espressif QEMU models the GPIO block as plain
+# MMIO (hw/gpio/esp32.c attaches it at DR_REG_GPIO_BASE), so the monitor's `xp`
+# command reads the live output register without patching the emulator.
+#
+# Register offsets within the GPIO block, identical across the supported chips
+# (TRM: GPIO_OUT_REG is base+0x04, GPIO_ENABLE_REG is base+0x2c). Only bit n of
+# OUT_W1TS/OUT_W1TC touches pin n, so polling OUT_REG alone cannot miss an edge
+# that lands between two samples: each sample is the complete pin state.
+GPIO_REGISTER_OFFSETS = {
+    "esp32":   0x3FF44000,
+    "esp32s2": 0x3F000000,
+    "esp32s3": 0x60004000,
+    "esp32c3": 0x60030000,
+    "esp32c6": 0x60003000,
+    "esp32h2": 0x60003000,
+}
+GPIO_OUT_OFFSET = 0x04
+GPIO_ENABLE_OFFSET = 0x2C
+# Pins above 31 live in OUT1_REG. Reading only the low word would silently drop
+# an LED on GPIO33..35, which the classic ESP32 exposes on some boards.
+GPIO_OUT1_OFFSET = 0x18C
+GPIO_ENABLE1_OFFSET = 0x218
+# A blink loop toggles far faster than a person can watch, and the artifact is a
+# JSON string. Cap the recorded edges; the tail matters most because it is the
+# level the program actually leaves the board in.
+GPIO_MAX_EVENTS = 400
+# Samples per second. 20 Hz resolves a 500 ms blink cleanly and keeps the monitor
+# round-trips negligible next to a 20 s boot window.
+GPIO_SAMPLE_HZ = 20
 
 
 class BootError(Exception):
@@ -428,14 +464,179 @@ def missing_shared_libraries(binary: pathlib.Path) -> list[str]:
     return [line.split("=>")[0].strip() for line in result.stdout.splitlines() if "not found" in line]
 
 
+_HEX_WORD = re.compile(r"0x([0-9a-fA-F]{1,8})")
+
+
+def parse_monitor_words(reply: str, want: int) -> list[int] | None:
+    """The `want` little-endian words QEMU's `xp` reply reports, or None.
+
+    A monitor reply looks like `0000003ff44004: 0x00000004`, i.e. the address it
+    read followed by one hex word per unit. Anything that does not carry the
+    requested count is treated as unreadable rather than guessed at: a truncated
+    reply would otherwise record a wrong pin level.
+    """
+    body = reply.split(":", 1)[-1] if ":" in reply else reply
+    words = [int(m.group(1), 16) for m in _HEX_WORD.finditer(body)]
+    return words if len(words) >= want else None
+
+
+def gpio_levels_from(out_low: int, out_high: int, enable_low: int, enable_high: int) -> dict[int, bool]:
+    """Pin levels the guest drives high, from the OUT/ENABLE register pair.
+
+    A pin only counts as driven when its output-enable bit is set; an input pin
+    reads whatever the pull resistor says and must not light an LED.
+    """
+    levels: dict[int, bool] = {}
+    for base, out, enable in ((0, out_low, enable_low), (32, out_high, enable_high)):
+        driven = out & enable
+        for bit in range(32):
+            pin = base + bit
+            if pin >= 40:
+                break
+            levels[pin] = bool(driven >> bit & 1)
+    return levels
+
+
+def gpio_events_from_samples(samples: list[tuple[float, dict[int, bool]]]) -> list[dict]:
+    """Collapse polled pin states into the `program_gpio` edge list the browser replays.
+
+    The shape matches the Raspberry Pi builder's events (`at` seconds, `op`,
+    `pin`, `args`) so `piPinReplay.ts` consumes ESP32 runs unchanged. Only changes
+    are emitted: a steady HIGH for 20 s is one event, not four hundred.
+    """
+    events: list[dict] = []
+    previous: dict[int, bool] = {}
+    for at, levels in samples:
+        for pin in sorted(levels):
+            level = levels[pin]
+            # Only report a pin once it has been driven, so the sketch's own
+            # setup() produces the first edge instead of a phantom LOW.
+            if pin in previous and previous[pin] == level:
+                continue
+            previous[pin] = level
+            events.append({"at": round(at, 3), "op": "GPIO", "pin": pin,
+                           "args": ["1" if level else "0"]})
+    if len(events) > GPIO_MAX_EVENTS:
+        # Keep the head so the blink pattern is visible, and the final edge of
+        # every pin so the board rests in the state the program left it in.
+        tail: dict[int, dict] = {}
+        for event in events[GPIO_MAX_EVENTS:]:
+            tail[event["pin"]] = event
+        events = events[:GPIO_MAX_EVENTS - len(tail)] + list(tail.values())
+    return events
+
+
+class QemuMonitor:
+    """Minimal HMP client over QEMU's unix-socket monitor.
+
+    Used only to poll the GPIO registers while the guest runs. Every failure here
+    degrades to "no pin data" — the UART capture is the primary product and must
+    not depend on the monitor being reachable or speaking a known dialect.
+    """
+
+    def __init__(self, path: pathlib.Path):
+        self.path = path
+        self.sock: socket.socket | None = None
+
+    def __enter__(self):
+        try:
+            self.sock = socket.create_connection(str(self.path), timeout=5.0)
+        except OSError:
+            self.sock = None
+            return self
+        try:
+            self._drain()
+        except OSError:
+            self.sock = None
+        return self
+
+    def __exit__(self, *_exc):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        return False
+
+    @property
+    def usable(self) -> bool:
+        return self.sock is not None
+
+    def _drain(self) -> str:
+        """Read until the monitor pauses, which means it finished a reply."""
+        assert self.sock is not None
+        chunks: list[str] = []
+        while True:
+            try:
+                data = self.sock.recv(4096)
+            except OSError:
+                raise
+            if not data:
+                break
+            chunks.append(data.decode("utf-8", errors="replace"))
+            if chunks[-1].endswith("(qemu)") or chunks[-1].endswith("\n"):
+                # Give a split reply one more short chance, then stop.
+                self.sock.settimeout(0.25)
+                try:
+                    extra = self.sock.recv(4096)
+                except OSError:
+                    extra = b""
+                if extra:
+                    chunks.append(extra.decode("utf-8", errors="replace"))
+                    continue
+                break
+        return "".join(chunks)
+
+    def command(self, line: str) -> str | None:
+        if self.sock is None:
+            return None
+        try:
+            self.sock.sendall((line + "\n").encode())
+            return self._drain()
+        except OSError:
+            self.sock = None
+            return None
+
+
+def poll_gpio_samples(
+    monitor: QemuMonitor,
+    chip: str,
+    started: float,
+    limit: float,
+) -> list[tuple[float, dict[int, bool]]]:
+    """Sample the GPIO output registers until `limit` seconds after boot began."""
+    base = GPIO_REGISTER_OFFSETS.get(chip)
+    if base is None or not monitor.usable:
+        return []
+    interval = 1.0 / GPIO_SAMPLE_HZ
+    samples: list[tuple[float, dict[int, bool]]] = []
+    while True:
+        now = time.monotonic() - started
+        if now >= limit:
+            break
+        remaining = min(interval, limit - now)
+        time.sleep(max(0.0, remaining))
+        reply = monitor.command(f"xp /2xw {base + GPIO_OUT_OFFSET:#x}")
+        words = parse_monitor_words(reply, 2) if reply else None
+        if words is None:
+            break
+        en_reply = monitor.command(f"xp /2xw {base + GPIO_ENABLE_OFFSET:#x}")
+        en_words = parse_monitor_words(en_reply, 2) if en_reply else None
+        if en_words is None:
+            break
+        samples.append((now, gpio_levels_from(words[0], words[1], en_words[0], en_words[1])))
+    return samples
+
+
 def run_qemu(
     image: bytes,
     chip: str,
     qemu_binary: pathlib.Path,
     seconds: int,
     workdir: pathlib.Path,
-) -> tuple[str, int]:
-    """Boot the image for a fixed window and return (UART output, exit code)."""
+) -> tuple[str, int, list[dict]]:
+    """Boot the image for a fixed window and return (UART output, exit code, pin events)."""
     _, machine = QEMU_MACHINES[chip]
     workdir.mkdir(parents=True, exist_ok=True)
     flash = workdir / "flash.bin"  # QEMU may write to its drive: never the original.
@@ -443,6 +644,12 @@ def run_qemu(
     uart = workdir / "uart.log"  # the board's UART0 (QEMU stdout)
     diagnostics = workdir / "qemu.err"  # QEMU's own messages (stderr)
     share_dir = qemu_binary.parent.parent / "share" / "qemu"
+    # `-nographic` routes UART0 to stdout and muxes the monitor onto it too, which
+    # would corrupt the serial capture. Redirecting the monitor to its own socket
+    # keeps stdout purely the board's output and still lets GPIO be polled.
+    monitor_path = workdir / "monitor.sock"
+    if monitor_path.exists():
+        monitor_path.unlink()
     command = [
         "timeout", "-k", "2s", f"{seconds}s",
         str(qemu_binary),
@@ -450,12 +657,39 @@ def run_qemu(
         "-nographic", "-machine", machine, "-nic", "none",
         "-drive", f"file={flash},if=mtd,format=raw",
         "-no-reboot",
+        "-monitor", f"unix:{monitor_path},server,nowait",
     ]
+    started = time.monotonic()
     with uart.open("wb") as out, diagnostics.open("wb") as err:
-        completed = subprocess.run(command, stdout=out, stderr=err, check=False)
+        completed = subprocess.Popen(command, stdout=out, stderr=err)
+        # QEMU creates the socket during machine init; wait briefly for it.
+        monitor = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if monitor_path.exists():
+                monitor = QemuMonitor(monitor_path)
+                if monitor.usable:
+                    break
+                monitor.__exit__(None, None, None)
+            time.sleep(0.25)
+        samples: list[tuple[float, dict[int, bool]]] = []
+        if monitor is not None and monitor.usable:
+            try:
+                samples = poll_gpio_samples(monitor, chip, started, float(seconds))
+            finally:
+                monitor.__exit__(None, None, None)
+        elif monitor is None:
+            monitor = QemuMonitor(monitor_path)
+            monitor.__exit__(None, None, None)
+        try:
+            completed.wait(timeout=seconds + 30)
+        except subprocess.TimeoutExpired:
+            completed.kill()
+            completed.wait()
     text = uart.read_bytes().decode("utf-8", errors="replace").replace("\r", "")
     lines = [line for line in text.split("\n") if not line.startswith(QEMU_INFO_PREFIXES)]
-    return "\n".join(lines)[-OUTPUT_LIMIT:], completed.returncode
+    return "\n".join(lines)[-OUTPUT_LIMIT:], completed.returncode, gpio_events_from_samples(samples)
+
 
 
 def boot_image(
@@ -468,7 +702,8 @@ def boot_image(
     work_root: pathlib.Path,
 ) -> dict:
     """Build the flash image, boot it and return the program_* result keys."""
-    outcome: dict = {"program_runner": None, "program_stdout": "", "program_exit": None, "program_error": None}
+    outcome: dict = {"program_runner": None, "program_stdout": "", "program_exit": None,
+                     "program_error": None, "program_gpio": []}
     try:
         chip = chip_for_fqbn(fqbn)
         if chip not in QEMU_MACHINES:
@@ -489,11 +724,12 @@ def boot_image(
         missing = missing_shared_libraries(qemu_binary)
         if missing:
             raise BootError("QEMU shared libraries not installed: " + ", ".join(missing))
-        text, code = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
+        text, code, pins = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
     except (BootError, OSError, subprocess.SubprocessError, KeyError) as error:
         outcome["program_error"] = str(error)
         return outcome
-    outcome.update(program_runner=QEMU_RUNNER_NAME, program_stdout=text, program_exit=code)
+    outcome.update(program_runner=QEMU_RUNNER_NAME, program_stdout=text, program_exit=code,
+                   program_gpio=pins)
     return outcome
 
 

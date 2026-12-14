@@ -302,7 +302,8 @@ jobs:
                       boot_result = json.loads(boot.read_text(encoding='utf-8'))
                   except ValueError:
                       boot_result = {}
-                  for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error'):
+                  for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error',
+                              'program_gpio'):
                       if key in boot_result:
                           result[key] = boot_result[key]
           pathlib.Path('result.json').write_text(json.dumps(result))
