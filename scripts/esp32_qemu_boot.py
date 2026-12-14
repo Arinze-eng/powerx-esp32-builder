@@ -163,9 +163,14 @@ BUILTIN_LED_PIN = 2
 PX_GPIO_RE = re.compile(r"\bPX\s+GPIO\s+(\d{1,2})\s+([01])\b", re.IGNORECASE)
 PX_PWM_RE = re.compile(r"\bPX\s+PWM\s+(\d{1,2})\s+(\d{1,3}(?:\.\d+)?)\b", re.IGNORECASE)
 PX_PULL_RE = re.compile(r"\bPX\s+PULL\s+(\d{1,2})\s+(up|down|off)\b", re.IGNORECASE)
+# Tone: "PX TONE <pin> <hz>" — drives buzzer/speaker frequency via setPwmFreq.
+PX_TONE_RE = re.compile(r"\bPX\s+TONE\s+(\d{1,2})\s+(\d+)\b", re.IGNORECASE)
+# Analog voltage: "PX ANALOG <pin> <mv>" — drives ADC display (0-3300 mV).
+PX_ANALOG_RE = re.compile(r"\bPX\s+ANALOG\s+(\d{1,2})\s+(\d+)\b", re.IGNORECASE)
 PX_PULL_WORDS = {"up": "pud_up", "down": "pud_down", "off": "pud_off"}
 PX_MAX_PIN = 48
 PX_MAX_DUTY = 100.0
+PX_MAX_MILLIVOLTS = 3300  # ESP32 ADC full-scale
 # "pin 2 high" / "gpio13=1" / "io 4 low" — an explicit number beside a level word.
 PIN_LEVEL_RE = re.compile(
     r"\b(?:pin|gpio|io)\s*(\d{1,2})\b[^\n]*?"
@@ -518,6 +523,20 @@ def _px_event(line: str) -> tuple[str, int, object] | None:
         pin = int(match.group(1))
         if pin <= PX_MAX_PIN:
             return ("pull", pin, PX_PULL_WORDS[match.group(2).lower()])
+        return None
+    # Tone: emits a PWM_START with hz only (no duty change); drives buzzer freq.
+    match = PX_TONE_RE.search(line)
+    if match:
+        pin, hz = int(match.group(1)), int(match.group(2))
+        if pin <= PX_MAX_PIN and 0 < hz <= 40_000_000:
+            return ("tone", pin, hz)
+        return None
+    # Analog voltage: emits ANALOG_VOLTAGE op; drives ADC display.
+    match = PX_ANALOG_RE.search(line)
+    if match:
+        pin, mv = int(match.group(1)), int(match.group(2))
+        if pin <= PX_MAX_PIN and 0 <= mv <= PX_MAX_MILLIVOLTS:
+            return ("analog", pin, mv)
     return None
 
 
@@ -579,9 +598,17 @@ def gpio_events_from_serial(text: str) -> list[dict]:
             duty = str(int(value)) if float(value).is_integer() else str(value)
             events.append({"at": at, "op": "PWM_CHANGE", "pin": pin,
                            "args": ["1000", duty]})
-        else:
-            events.append({"at": at, "op": "GPIO_SETUP", "pin": pin,
-                           "args": ["in", value]})
+        elif kind == "tone":
+            # Tone: emit PWM_START with hz only; no duty (keeps current duty).
+            events.append({"at": at, "op": "PWM_START", "pin": pin,
+                           "args": [str(value), "50"]})
+        else:  # pull or analog
+            if kind == "pull":
+                events.append({"at": at, "op": "GPIO_SETUP", "pin": pin,
+                               "args": ["in", value]})
+            else:  # analog
+                events.append({"at": at, "op": "ANALOG_VOLTAGE", "pin": pin,
+                               "args": [str(value)]})
     if len(events) > MAX_GPIO_EVENTS:
         tail_events: dict[int, dict] = {}
         for event in events[MAX_GPIO_EVENTS:]:

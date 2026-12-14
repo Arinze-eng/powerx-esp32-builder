@@ -351,3 +351,22 @@ def test_sensor_prose_stays_silent() -> None:
     for line in ("Sensor: 24.5 C", "DHT22 reading 61%", "connection lost",
                  "booting app", "uptime 12000 ms"):
         assert boot.gpio_events_from_serial(line) == [], line
+
+
+def test_px_tone_line_becomes_pwm_start_event() -> None:
+    events = boot.gpio_events_from_serial("PX TONE 25 440")
+    assert [(e["op"], e["pin"], e["args"]) for e in events] == [
+        ("PWM_START", 25, ["440", "50"]),
+    ]
+
+
+def test_px_analog_line_becomes_analog_voltage_event() -> None:
+    events = boot.gpio_events_from_serial("PX ANALOG 36 1850")
+    assert [(e["op"], e["pin"], e["args"]) for e in events] == [
+        ("ANALOG_VOLTAGE", 36, ["1850"]),
+    ]
+
+
+def test_px_analog_rejects_out_of_range_mv() -> None:
+    # ESP32 ADC full-scale is 3300 mV; higher readings are dropped.
+    assert boot.gpio_events_from_serial("PX ANALOG 36 4000") == []
