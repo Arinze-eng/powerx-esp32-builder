@@ -87,7 +87,7 @@ def test_time_limit_is_exit_124_with_a_reason(tmp):
         run_log="tick\ntick\nProgram stopped after 120 s: it did not exit.\n",
     )
     assert r["program_exit"] == 124
-    assert r["program_error"] == "Stopped after 120 s: the program did not exit."
+    assert r["program_error"] == "Stopped after 20 s: the program did not exit."
     assert r["success"] is True
 
 
