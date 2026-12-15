@@ -76,16 +76,19 @@ jobs:
               arduino-cli config add board_manager.additional_urls \
                 https://drazzy.com/package_drazzy.com_index.json
               arduino-cli core update-index
+              for attempt in 1 2 3; do arduino-cli core install ATTinyCore:avr && break; echo 'core install attempt failed; retrying'; sleep 5; done
               arduino-cli core install ATTinyCore:avr
               ;;
             rp2040:*)
               arduino-cli config add board_manager.additional_urls \
                 https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
               arduino-cli core update-index
+              for attempt in 1 2 3; do arduino-cli core install rp2040:rp2040 && break; echo 'core install attempt failed; retrying'; sleep 5; done
               arduino-cli core install rp2040:rp2040
               ;;
             *)
               arduino-cli core update-index
+              for attempt in 1 2 3; do arduino-cli core install arduino:avr && break; echo 'core install attempt failed; retrying'; sleep 5; done
               arduino-cli core install arduino:avr
               ;;
           esac

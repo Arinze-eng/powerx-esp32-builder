@@ -84,10 +84,12 @@ jobs:
               arduino-cli config add board_manager.additional_urls \
                 https://drazzy.com/package_drazzy.com_index.json
               arduino-cli core update-index
+              for attempt in 1 2 3; do arduino-cli core install ATTinyCore:avr && break; echo 'core install attempt failed; retrying'; sleep 5; done
               arduino-cli core install ATTinyCore:avr
               ;;
             *)
               arduino-cli core update-index
+              for attempt in 1 2 3; do arduino-cli core install arduino:avr && break; echo 'core install attempt failed; retrying'; sleep 5; done
               arduino-cli core install arduino:avr
               ;;
           esac

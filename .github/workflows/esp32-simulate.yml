@@ -123,7 +123,12 @@ jobs:
             arduino-cli config init --overwrite
             arduino-cli config add board_manager.additional_urls \
               https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-            arduino-cli core update-index
+            arduino-cli core update-index || arduino-cli core update-index
+            for attempt in 1 2 3; do
+              arduino-cli core install esp32:esp32@2.0.17 && break
+              echo "core install attempt $attempt failed; retrying"
+              sleep 5
+            done
             arduino-cli core install esp32:esp32@2.0.17
           fi
 
