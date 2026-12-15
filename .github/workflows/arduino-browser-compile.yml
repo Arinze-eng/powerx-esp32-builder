@@ -1,0 +1,172 @@
+name: Arduino (AVR/RP2040) compile
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_b64:
+        description: Base64-encoded compile request JSON
+        required: true
+        type: string
+      job_id:
+        description: PowerX compile job identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decode request and materialize sources
+        env:
+          REQUEST_B64: ${{ inputs.request_b64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, os, pathlib
+          payload = json.loads(gzip.decompress(base64.b64decode(os.environ['REQUEST_B64'])))
+          if not isinstance(payload, dict):
+              raise SystemExit('compile request must be an object')
+          board = str(payload.get('board_fqbn', ''))
+          allowed_vendors = ('arduino:avr:', 'ATTinyCore:avr:', 'rp2040:rp2040:')
+          if not board.startswith(allowed_vendors):
+              raise SystemExit(f'this workflow only accepts Arduino AVR/ATtiny/RP2040 FQBNs, got {board!r}')
+          if str(payload.get('language') or 'arduino').lower() != 'arduino':
+              raise SystemExit('this workflow compiles Arduino sources only')
+          files = payload.get('files') or []
+          if not files:
+              raise SystemExit('compile request has no files')
+          sketch = pathlib.Path('/tmp/powerx-sketch')
+          sketch.mkdir(parents=True, exist_ok=True)
+          for item in files:
+              name = str(item.get('name', ''))
+              if not name or name.startswith('/') or '..' in name.split('/'):
+                  raise SystemExit(f'invalid source filename: {name!r}')
+              path = sketch / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(str(item.get('content', '')), encoding='utf-8')
+          root_sketches = [
+              path for path in sketch.iterdir()
+              if path.is_file() and path.parent == sketch and path.suffix.lower() == '.ino'
+          ]
+          if not (sketch / 'powerx-sketch.ino').exists():
+              if root_sketches:
+                  root_sketches[0].rename(sketch / 'powerx-sketch.ino')
+              else:
+                  (sketch / 'powerx-sketch.ino').write_text('// Generated entrypoint for non-.ino Arduino sources.\n')
+          pathlib.Path('/tmp/powerx-request.json').write_text(json.dumps(payload), encoding='utf-8')
+          PY
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@81d310742121c928ea9c8bbd407b4217b432ae02 # v2.0.0
+        with:
+          version: 1.0.4
+
+      - name: Install cores
+        run: |
+          fqbn=$(python3 -c "import json; print(json.load(open('/tmp/powerx-request.json'))['board_fqbn'])")
+          arduino-cli config init --overwrite
+          case "$fqbn" in
+            ATTinyCore:*)
+              arduino-cli config add board_manager.additional_urls \
+                https://drazzy.com/package_drazzy.com_index.json
+              arduino-cli core update-index
+              arduino-cli core install ATTinyCore:avr
+              ;;
+            rp2040:*)
+              arduino-cli config add board_manager.additional_urls \
+                https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+              arduino-cli core update-index
+              arduino-cli core install rp2040:rp2040
+              ;;
+            *)
+              arduino-cli core update-index
+              arduino-cli core install arduino:avr
+              ;;
+          esac
+
+      - name: Install declared Arduino libraries
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          payload = json.load(open('/tmp/powerx-request.json'))
+          for spec in payload.get('libraries') or []:
+              name = str(spec).split('@', 1)[0].strip()
+              if name:
+                  subprocess.run(['arduino-cli', 'lib', 'install', name], check=True)
+          PY
+
+      - name: Compile sketch
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          : > /tmp/compile.log
+          fqbn=$(python3 -c "import json; print(json.load(open('/tmp/powerx-request.json'))['board_fqbn'])")
+          mapfile -t option_args < <(python3 - <<'PY'
+          import json
+          options = json.load(open('/tmp/powerx-request.json')).get('board_options') or {}
+          for key, value in options.items():
+              print('--board-options')
+              print(f'{key}={str(value).lower() if isinstance(value, bool) else value}')
+          PY
+          )
+          arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
+            --warnings all --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
+          status=${PIPESTATUS[0]}
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Package compile result
+        if: always()
+        env:
+          BUILD_STATUS: ${{ steps.build.outputs.status }}
+        run: |
+          python3 - <<'PY'
+          import base64, glob, json, os, pathlib
+          status = int(os.environ.get('BUILD_STATUS') or '1')
+          stdout = pathlib.Path('/tmp/compile.log').read_text(errors='replace') if pathlib.Path('/tmp/compile.log').exists() else ''
+          diagnostic = stdout[-12000:] if stdout else 'No compiler output was captured.'
+          result = {
+              'success': status == 0,
+              'hex_content': None,
+              'uf2_content': None,
+              'binary_content': None,
+              'binary_type': None,
+              'stdout': stdout,
+              'stderr': '' if status == 0 else stdout,
+              'error': None if status == 0 else f'Arduino GitHub Actions compile failed.\n{diagnostic}',
+          }
+          if status == 0:
+              hexes = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/build/**/*.hex', recursive=True)]
+              if hexes:
+                  hex_file = max(hexes, key=lambda p: p.stat().st_size)
+                  result['hex_content'] = hex_file.read_text(errors='replace')
+              bins = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/build/**/*.bin', recursive=True)
+                      if p.endswith('.bin')]
+              if bins:
+                  result['binary_content'] = base64.b64encode(
+                      max(bins, key=lambda p: p.stat().st_size).read_bytes()).decode()
+                  result['binary_type'] = 'bin'
+              uf2s = [pathlib.Path(p) for p in glob.glob('/tmp/powerx-sketch/build/**/*.uf2', recursive=True)]
+              if uf2s:
+                  result['uf2_content'] = base64.b64encode(max(uf2s, key=lambda p: p.stat().st_size).read_bytes()).decode()
+              if not result['hex_content'] and not result['uf2_content'] and not result['binary_content']:
+                  result['success'] = False
+                  result['error'] = f'Arduino compile produced no firmware image.\n{diagnostic}'
+          pathlib.Path('result.json').write_text(json.dumps(result))
+          PY
+
+      - name: Upload compile result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arduino-compile-${{ inputs.job_id }}
+          path: result.json
+          retention-days: 1
