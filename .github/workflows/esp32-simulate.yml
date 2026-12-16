@@ -253,9 +253,17 @@ jobs:
             # not rely on them: CONFIG_* also arrives from the core's own
             # sdkconfig.h, and a header #define overrides a -D of the same name, so
             # the build keeps the coredump path either way.
-            ESP32_BUILD_EXTRA_FLAGS="-DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
+            # platform.txt:147 is
+            #   build.extra_flags=-DESP32 -DCORE_DEBUG_LEVEL=.. {build.extra_flags.{build.mcu}}
+            # so assigning it here REPLACES that whole value. Dropping -DESP32
+            # makes ESP32-unaware library guards take the AVR branch: Adafruit
+            # SSD1306 2.5.18 line 54 (`#if ... !defined(ESP32) ...`) then includes
+            # <util/delay.h>, which is an AVR header, and the OLED sketch fails to
+            # compile - the browser reports it as the display never coming up.
+            # Append instead, keeping the platform's own flags intact.
+            ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
             arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
-              --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS}" \
+              --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS} {build.extra_flags.$(echo "$fqbn" | cut -d: -f3)}" \
               --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
             status=${PIPESTATUS[0]}
             if [ "$status" = "0" ]; then
