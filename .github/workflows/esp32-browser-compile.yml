@@ -113,8 +113,32 @@ jobs:
             arduino-cli config init --overwrite
             arduino-cli config add board_manager.additional_urls \
               https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-            arduino-cli core update-index
-            arduino-cli core install esp32:esp32@2.0.17
+            arduino-cli core update-index || arduino-cli core update-index
+            # The core pulls a toolchain bundle from release-assets.githubusercontent.com;
+            # a drop mid-download used to fail the whole lane even though every tool the
+            # compiler needs had already landed. Retry until the core is actually usable,
+            # then verify the compiler is on disk. Re-running `core install` is a no-op
+            # when the core is already complete, so a retry costs nothing.
+            install_ok=0
+            for attempt in 1 2 3 4 5; do
+              if arduino-cli core install esp32:esp32@2.0.17; then
+                if arduino-cli core list | grep -q 'esp32:esp32'; then
+                  install_ok=1
+                  break
+                fi
+              fi
+              echo "ESP32 core install attempt $attempt failed; retrying in $((attempt * 10))s"
+              sleep $((attempt * 10))
+              arduino-cli core update-index || true
+            done
+            if [ "$install_ok" != "1" ]; then
+              echo "::error::ESP32 core could not be installed after 5 attempts"
+              exit 1
+            fi
+            if ! ls "$HOME/.arduino15/packages/esp32/tools/xtensa-esp32-elf-gcc" >/dev/null 2>&1; then
+              echo "::error::ESP32 xtensa toolchain missing after install"
+              exit 1
+            fi
           fi
 
       - name: Install declared Arduino libraries
