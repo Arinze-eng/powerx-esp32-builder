@@ -43,6 +43,27 @@ The sensor models live on the live browser bridge instead
 Do not read a `*_FAILED` line from the Actions lane as a compiler or workflow
 bug: it means the project did not wire that part.
 
+### `analogRead()` stalls the emulated core
+
+The SAR/ADC peripheral is not emulated, so a conversion never completes and the
+sketch blocks in it. The interrupt watchdog then fires:
+
+```
+Guru Meditation Error: Core 1 panic'ed (Interrupt wdt timeout on CPU1)
+```
+
+The register dump shows `SAR : 0x0000001a`, the ADC's SAR unit, and the panic
+lands on the first `analogRead()` — the line before it is the last thing
+printed. Two runs of the same sketch, differing only in whether they call
+`analogRead`, separate the cause: without it the firmware runs all eight
+seconds and reports `exit: 124` with every pin event captured; with it the core
+panics immediately.
+
+Nothing in the workflow can fix this — it is the emulator, not the build. A
+sketch that must run to completion in QEMU should avoid `analogRead()`, or the
+lane will report a panic after the events already captured. `PX ANALOG` lines
+still replay in the browser, where the ADC part is modelled.
+
 ### build.extra_flags must keep `-DESP32`
 
 `platform.txt` line 147 is
