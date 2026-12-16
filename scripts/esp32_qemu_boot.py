@@ -119,6 +119,95 @@ OUTPUT_LIMIT = 60000
 QEMU_INFO_PREFIXES = ("Adding SPI flash device",)
 MIB = 1024 * 1024
 
+# ── Reboot-loop detection and banner collapsing ──────────────────────────────
+# A firmware that hangs on an unemulated peripheral (or a driver blocking on an
+# unwired sensor) trips the hardware watchdog and restarts. Espressif's QEMU
+# reboots the guest in-process, so `-no-reboot` does NOT stop it: the boot ROM
+# banner reprints every cycle and the serial monitor fills with dozens of
+# identical `rst:0x7 (TG0WDT_SYS_RESET)` blocks. That wall is unreadable and hides
+# the one fact that matters — the sketch reset N times because of cause X.
+#
+# The policy here is honest, not permissive: we do NOT pretend a looping sketch
+# ran fine. We keep the FIRST boot banner (so the log still reads like a real
+# boot), collapse every later duplicate banner into nothing, and append a single
+# summary line naming the dominant reset cause and how many times it fired. The
+# caller also gets a structured `program_reset` field so the UI can show the cause
+# as data rather than scraping prose.
+RESET_BANNER_RE = re.compile(r"rst:0x([0-9a-fA-F]+)\s*\(([A-Z0-9_]+)\)")
+# Boot ROM preamble that repeats verbatim on every reset; used to recognise a
+# duplicate banner block so it can be dropped.
+BOOT_PREAMBLE_MARK = "ets Jul 29 2019"
+
+
+def analyse_resets(text):
+    """Summarise the reset banners in a UART transcript.
+
+    Returns None when the guest never reset past its first boot (the normal,
+    healthy case), so callers only surface anything when there is genuinely a
+    loop. Otherwise returns {cause, count, causes} where `cause` is the most
+    frequent reset reason and `count` is the number of resets beyond power-on.
+    """
+    matches = list(RESET_BANNER_RE.finditer(text))
+    if len(matches) < 2:
+        return None
+    causes = [m.group(2) for m in matches[1:]]
+    tally = {}
+    for cause in causes:
+        tally[cause] = tally.get(cause, 0) + 1
+    dominant = max(tally.items(), key=lambda kv: kv[1])[0]
+    return {"cause": dominant, "count": len(causes), "causes": tally}
+
+
+def collapse_reboot_banners(text):
+    """Rewrite a reboot-looping transcript into one readable block.
+
+    Keeps everything up to and including the first boot banner, drops each later
+    duplicate header and its ROM config dump, and appends a single summary line
+    naming the reset cause and count. Real program output between resets is kept.
+    """
+    analysis = analyse_resets(text)
+    if analysis is None:
+        return text
+    out = []
+    seen_banner = False
+    skip_block = False
+    # Program text that repeats verbatim on every reset (a sketch that prints the
+    # same thing before it hangs) is kept once, not once per cycle.
+    kept_program_lines = set()
+    for line in text.split("\n"):
+        is_preamble = BOOT_PREAMBLE_MARK in line
+        is_banner = RESET_BANNER_RE.search(line) is not None
+        if is_preamble or is_banner:
+            if not seen_banner:
+                out.append(line)
+                if is_banner:
+                    seen_banner = True
+                continue
+            skip_block = True
+            continue
+        if skip_block:
+            # Drop the ROM config dump that trails each banner; stop skipping at
+            # the first real program line so genuine output survives once.
+            if line.startswith(("configsip", "clk_drv", "mode:", "load:", "entry ",
+                                "SPIWP")):
+                continue
+            skip_block = False
+        if seen_banner and line.strip():
+            # After the first boot, a program line already emitted is a repeat from
+            # another reset cycle: keep it once so the log stays readable.
+            if line in kept_program_lines:
+                continue
+            kept_program_lines.add(line)
+        out.append(line)
+    body = "\n".join(out).rstrip()
+    causes = ", ".join(f"{c} x{n}" for c, n in sorted(analysis["causes"].items()))
+    note = ("\n\n[velxio] Firmware reset %d time(s) during the window - last cause "
+            "%s. Breakdown: %s. This is the guest hanging and being restarted by the "
+            "watchdog, not a build failure; a peripheral the emulator does not model "
+            "or a driver blocking on an unwired input is the usual cause."
+            % (analysis["count"], analysis["cause"], causes))
+    return body + note
+
 
 # ── Pin writes recovered from the UART transcript ───────────────────────────
 # The browser has no guest of its own on this lane, so a sketch's pin writes have
@@ -708,8 +797,15 @@ def run_qemu(
         completed = subprocess.run(command, stdout=out, stderr=err, check=False)
     text = uart.read_bytes().decode("utf-8", errors="replace").replace("\r", "")
     lines = [line for line in text.split("\n") if not line.startswith(QEMU_INFO_PREFIXES)]
-    cleaned = "\n".join(lines)[-OUTPUT_LIMIT:]
-    return cleaned, completed.returncode, gpio_events_from_serial(cleaned)
+    cleaned = "\n".join(lines)
+    # A watchdog reboot loop reprints the boot banner every cycle; collapse those
+    # duplicates into one readable block and surface the cause as data, so a
+    # hanging sketch reports "reset N times (cause)" instead of scrolling noise.
+    # Pin events are read from the collapsed text: the surviving first-boot output
+    # and any real prints between resets still carry them.
+    reset = analyse_resets(cleaned)
+    cleaned = collapse_reboot_banners(cleaned)[-OUTPUT_LIMIT:]
+    return cleaned, completed.returncode, gpio_events_from_serial(cleaned), reset
 
 
 def boot_image(
@@ -744,12 +840,14 @@ def boot_image(
         missing = missing_shared_libraries(qemu_binary)
         if missing:
             raise BootError("QEMU shared libraries not installed: " + ", ".join(missing))
-        text, code, pins = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
+        text, code, pins, reset = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
     except (BootError, OSError, subprocess.SubprocessError, KeyError) as error:
         outcome["program_error"] = str(error)
         return outcome
     outcome.update(program_runner=QEMU_RUNNER_NAME, program_stdout=text, program_exit=code,
                    program_gpio=pins)
+    if reset is not None:
+        outcome["program_reset"] = reset
     return outcome
 
 

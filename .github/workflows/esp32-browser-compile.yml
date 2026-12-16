@@ -333,7 +333,7 @@ jobs:
                   except ValueError:
                       boot_result = {}
                   for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error',
-                              'program_gpio'):
+                              'program_gpio', 'program_reset'):
                       if key in boot_result:
                           result[key] = boot_result[key]
           pathlib.Path('result.json').write_text(json.dumps(result))
