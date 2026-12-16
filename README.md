@@ -25,6 +25,39 @@ Chips: ESP32 (`esp32`), ESP32-S3, ESP32-C3, ESP32-C6 and ESP32-H2 boot. ESP32-S2
 
 The boot is best effort: a failure never fails the compile.
 
+### Sensor and display models do not exist in the QEMU boot
+
+`scripts/esp32_qemu_boot.py` is a pure UART capture: it boots the image and
+returns what the board prints. Nothing is attached to the emulated I2C bus.
+A sketch that probes for a device therefore behaves exactly as it would on a
+bare board with nothing wired:
+
+- `bmp.begin()` / `mpu.begin()` return false and the driver reports `init FAILED`;
+- `dht.readTemperature()` returns NaN;
+- an OLED sketch still reaches `SSD1306 init OK` only because
+  `Adafruit_SSD1306::begin()` accepts the address without a device answering —
+  the display simply stays black.
+
+The sensor models live on the live browser bridge instead
+(`backend/app/services/esp32_i2c_slaves.py`, wired by the project's own parts).
+Do not read a `*_FAILED` line from the Actions lane as a compiler or workflow
+bug: it means the project did not wire that part.
+
+### build.extra_flags must keep `-DESP32`
+
+`platform.txt` line 147 is
+
+```
+build.extra_flags=-DESP32 -DCORE_DEBUG_LEVEL={build.code_debug} {build.loop_core} {build.event_core} {build.defines} {build.extra_flags.{build.mcu}}
+```
+
+Passing `--build-property build.extra_flags=...` **replaces** that whole value.
+Dropping `-DESP32` sends any ESP32-unaware guard down the AVR branch — notably
+`Adafruit_SSD1306.cpp` line 54, which then includes the AVR-only
+`<util/delay.h>` and fails with `util/delay.h: No such file or directory`.
+Both lanes therefore pass `-DESP32` explicitly and re-append
+`{build.extra_flags.<mcu>}` so USB-CDC and friends still reach the compiler.
+
 ## Dispatch contract
 
 PowerX sends a `workflow_dispatch` request to the `main` branch with two string inputs:
