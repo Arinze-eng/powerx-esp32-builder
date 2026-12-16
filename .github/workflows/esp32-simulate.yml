@@ -310,7 +310,17 @@ jobs:
             # <util/delay.h>, which is an AVR header, and the OLED sketch fails to
             # compile - the browser reports it as the display never coming up.
             # Append instead, keeping the platform's own flags intact.
-            ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
+            # The core's generic `esp32` variant ships NO LED_BUILTIN (unlike the AVR
+            # boards this template copies). Espressif's own docs and the
+            # arduino-esp32 issue tracker both confirm it: only some specific
+            # board variants define it. ESP32 DevKit C V4 wires the on-board LED
+            # to GPIO2, and every example in this editor says `LED_BUILTIN`, so
+            # without this the very first blink sketch fails with
+            # "'LED_BUILTIN' was not declared in this scope".
+            # -D beats a variant header that omits the symbol, and a sketch or
+            # library that defines it itself gets a harmless redefinition of the
+            # same number.
+            ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DLED_BUILTIN=2 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
             arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
               --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS} {build.extra_flags.$(echo "$fqbn" | cut -d: -f3)}" \
               --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log

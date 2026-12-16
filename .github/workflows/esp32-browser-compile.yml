@@ -250,7 +250,7 @@ jobs:
             # ESP32-unaware library guards take the AVR branch (Adafruit SSD1306
             # 2.5.18 line 54 includes <util/delay.h>, an AVR header) and the sketch
             # fails to compile. Append instead, keeping the platform flags intact.
-            ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
+            ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DLED_BUILTIN=2 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
             arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
               --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS} {build.extra_flags.$(echo "$fqbn" | cut -d: -f3)}" \
               --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log
