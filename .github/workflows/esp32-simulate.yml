@@ -238,6 +238,29 @@ jobs:
               --install || echo "::warning::library resolution failed; continuing"
           fi
 
+      # arduino-esp32 links PREBUILT IDF static libraries and ships its config as
+      # a generated header, so sdkconfig knobs are unreachable from arduino-cli:
+      # --build-property -DCONFIG_ESP_TASK_WDT=0 cannot change an already-compiled
+      # library, and the header defines the same names unconditionally. The core's
+      # defaults (task WDT 5 s, int WDT 300 ms, panic -> reboot, brownout detect,
+      # coredump-to-flash) are precisely what makes firmware reset-loop inside QEMU
+      # instead of reaching setup(). Patch the header to the values the server lane
+      # uses so both lanes emit firmware with the same runtime contract.
+      - name: Patch Arduino core sdkconfig for QEMU
+        run: |
+          CORE="$HOME/.arduino15/packages/esp32/hardware/esp32"
+          VER=$(ls "$CORE" 2>/dev/null | tail -1)
+          if [ -z "$VER" ]; then
+            echo "::error::installed arduino-esp32 core not found under $CORE"
+            exit 1
+          fi
+          # Every chip dir must be patched, not just esp32: an S3 or C3 build reads
+          # tools/sdk/esp32s3/<mode>/include/sdkconfig.h and would keep the
+          # watchdog defaults.
+          python3 scripts/esp32_patch_core.py --core-dir "$CORE/$VER"
+          python3 scripts/esp32_patch_core.py --core-dir "$CORE/$VER" --dry-run \
+            | grep -q "already correct\|nothing changed"
+
       - name: Setup ESP-IDF
         run: |
           if [ "$(cat /tmp/powerx-mode)" = "espidf" ]; then
