@@ -79,10 +79,17 @@ jobs:
           ]
           if mode == 'arduino' and not (sketch / 'powerx-sketch.ino').exists():
               # Arduino CLI requires the root sketch filename to match the
-              # temporary sketch directory. Rename (rather than duplicate) a
-              # user-provided root .ino so setup()/loop() are not compiled twice.
+              # temporary sketch directory, AND compiles every root .ino in that
+              # directory together. Renaming only root_sketches[0] left a second
+              # root .ino in place, so two files each defining setup()/loop()
+              # reached the compiler and produced `redefinition of 'void setup()'`
+              # -- an error naming neither file usefully, costing a full rebuild.
+              # So: promote exactly one root .ino, and move any others out of the
+              # sketch root where the compiler cannot see them.
               if root_sketches:
                   root_sketches[0].rename(sketch / 'powerx-sketch.ino')
+                  for extra in root_sketches[1:]:
+                      extra.rename(sketch / f'{extra.stem}.ino.excluded')
               else:
                   # Arduino CLI also requires a root-level sketch .ino when
                   # the uploaded project consists only of .cpp/.c sources.

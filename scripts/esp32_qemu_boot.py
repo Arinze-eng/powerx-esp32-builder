@@ -82,6 +82,25 @@ VARIANT_CHIPS = {
     "esp32h2": "esp32h2",
 }
 
+# chip -> QEMU timer-group driver id, for disabling the emulated watchdogs.
+# Espressif's QEMU arms TG0 WDT at reset, so a sketch that blocks past the
+# 5s report / 10s reset window is rebooted by the dog rather than running.
+# Under a runner with no `-icount` throttle, guest time races wall-clock and
+# plain `delay()` calls trip it: the model then "fixes" correct firmware by
+# inserting yield(), which on ESP32 cannot help -- delay() already yields to
+# the idle task that feeds the dog. The observation lane wants the sketch's
+# own behaviour, not a watchdog reprimand, so the dogs are switched off.
+# NOTE: esp32s3 deliberately uses the *esp32c3* driver id -- S3 shares the C3
+# timer-group implementation (per espressif/esp-toolchain-docs qemu/esp32s3).
+WDT_DRIVER_IDS = {
+    "esp32": "timer.esp32.timg",
+    "esp32s2": "timer.esp32.timg",
+    "esp32s3": "timer.esp32c3.timg",
+    "esp32c3": "timer.esp32c3.timg",
+    "esp32c6": "timer.esp32c3.timg",
+    "esp32h2": "timer.esp32c3.timg",
+}
+
 # Bootloader flash offset per chip. Everything else is the same across chips.
 BOOTLOADER_OFFSETS = {"esp32": 0x1000, "esp32s2": 0x1000}
 DEFAULT_BOOTLOADER_OFFSET = 0x0
@@ -785,12 +804,19 @@ def run_qemu(
     uart = workdir / "uart.log"  # the board's UART0 (QEMU stdout)
     diagnostics = workdir / "qemu.err"  # QEMU's own messages (stderr)
     share_dir = qemu_binary.parent.parent / "share" / "qemu"
+    # An unknown chip gets no flag rather than a wrong one: a bad driver id
+    # makes QEMU exit outright, which would turn a bootable board into a
+    # silent "simulation failed". Keep the shipped behaviour instead and let
+    # analyse_resets() report any real watchdog loop honestly.
+    wdt_driver = WDT_DRIVER_IDS.get(chip)
     command = [
         "timeout", "-k", "2s", f"{seconds}s",
         str(qemu_binary),
         *(["-L", str(share_dir)] if share_dir.is_dir() else []),
         "-nographic", "-machine", machine, "-nic", "none",
         "-drive", f"file={flash},if=mtd,format=raw",
+        *(["-global", f"driver={wdt_driver},property=wdt_disable,value=true"]
+          if wdt_driver else []),
         "-no-reboot",
     ]
     with uart.open("wb") as out, diagnostics.open("wb") as err:
