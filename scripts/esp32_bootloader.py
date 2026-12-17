@@ -192,6 +192,15 @@ def build_bootloader(
         log(f"[bootloader] unsupported chip {chip!r}")
         return False
 
+    # Absolute: idf.py and ninja both run with cwd set inside the build tree, so a
+    # relative --idf-path would resolve against that directory and vanish.
+    idf_root = pathlib.Path(idf_path).expanduser().resolve()
+    out = pathlib.Path(out).expanduser().resolve()
+    idf_py = idf_root / "tools" / "idf.py"
+    if not idf_py.is_file():
+        log(f"[bootloader] {idf_py} not found")
+        return False
+
     work = out.parent / f".bootloader-build-{target}"
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
@@ -213,13 +222,26 @@ def build_bootloader(
         'idf_component_register(SRCS "stub.c" INCLUDE_DIRS ".")\n', encoding="utf-8"
     )
     (main / "stub.c").write_text("void app_main(void) {}\n", encoding="utf-8")
-    # Kconfig choice symbols are spelled exactly as ESP-IDF declares them:
-    # CONFIG_ESPTOOLPY_FLASHSIZE_4MB (with the B). A guessed name is silently
-    # ignored by kconfig, which then falls back to its own default and stamps a
-    # 256K flash size into the bootloader header — QEMU refuses to boot that.
-    size_symbol = flash_size.upper()          # "4MB" -> "4MB"
-    if not size_symbol.startswith(("256K", "512K")) and not size_symbol.endswith("M"):
-        size_symbol += "M"
+    # Kconfig choice symbols are spelled exactly as ESP-IDF declares them, and a
+    # wrong name is silently ignored (kconfig then keeps its own default and the
+    # build still "succeeds"). Verified against v5.2's esptool_py/Kconfig.projbuild:
+    #   ESPTOOLPY_FLASHSIZE_{1MB,2MB,4MB,8MB,16MB,32MB,64MB,128MB}
+    # plus ESPTOOLPY_FLASHSIZE_{256K,512K}. Note there is NO "_4M" and no bare
+    # "_4": appending an M to an already-MB-terminated value produced
+    # CONFIG_ESPTOOLPY_FLASHSIZE_4MBM, which kconfig dropped, leaving 2MB in the
+    # header and QEMU refusing to boot. Map explicitly instead of string-mangling.
+    FLASH_SIZE_SYMBOLS = {
+        "256k": "256K", "512k": "512K",
+        "1m": "1MB", "2m": "2MB", "4m": "4MB", "8m": "8MB",
+        "16m": "16MB", "32m": "32MB", "64m": "64MB", "128m": "128MB",
+        "1mb": "1MB", "2mb": "2MB", "4mb": "4MB", "8mb": "8MB",
+        "16mb": "16MB", "32mb": "32MB", "64mb": "64MB", "128mb": "128MB",
+    }
+    size_symbol = FLASH_SIZE_SYMBOLS.get(flash_size.strip().lower())
+    if size_symbol is None:
+        log(f"[bootloader] unrecognised flash size {flash_size!r}; not emitting a "
+            "FLASHSIZE symbol rather than guessing one kconfig will ignore")
+        return False
     defaults = [
         f"CONFIG_IDF_TARGET=\"{target}\"",
         f"CONFIG_ESPTOOLPY_FLASHMODE_{flash_mode.upper()}=y",
@@ -233,8 +255,8 @@ def build_bootloader(
     (project / "sdkconfig.defaults").write_text("\n".join(defaults) + "\n", encoding="utf-8")
 
     env = dict(os.environ)
-    env["IDF_PATH"] = idf_path
-    export_sh = pathlib.Path(idf_path, "export.sh")
+    env["IDF_PATH"] = str(idf_root)
+    export_sh = idf_root / "export.sh"
     if export_sh.is_file():
         probe = subprocess.run(
             ["bash", "-lc", f"source {shlex.quote(str(export_sh))} >/dev/null 2>&1 && env"],
@@ -251,8 +273,7 @@ def build_bootloader(
     ninja = ["ninja"]
     build_dir = project / "build"
     rc = _run(
-        ["python3", str(pathlib.Path(idf_path, "tools", "idf.py")),
-         "-D", f"IDF_TARGET={target}", "reconfigure"],
+        ["python3", str(idf_py), "-D", f"IDF_TARGET={target}", "reconfigure"],
         project, env, log,
     )
     if rc != 0:
@@ -266,41 +287,27 @@ def build_bootloader(
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bootloader_bin, out)
 
-    # Verify the produced header instead of trusting sdkconfig.defaults: kconfig
-    # drops an unknown symbol without failing the build, so a typo looks like a
-    # success and yields an unbootable image (a 256K flash size made QEMU refuse
-    # to boot at all). Read the SPI image header back and assert the contract.
+    # Verify what we produced rather than trusting sdkconfig.defaults: kconfig drops
+    # an unknown symbol without failing the build, so a typo looks like a success.
+    # Only assert what is genuinely encoded here. In esp_image_header_t byte 2 holds
+    # the flash MODE in its low nibble; the high nibble is the size but esptool
+    # writes 0 there unless --flash_size is passed (the bootloader is flashed at a
+    # fixed offset and detects the chip's size at runtime), so the shipped prebuilt
+    # reads e9 03 02 2f and a correct source-built one reads e9 04 02 2f -- identical
+    # except segment count. Asserting a non-zero size nibble rejects GOOD images,
+    # which an earlier revision of this check did.
     data = out.read_bytes()
     if not data or data[0] != 0xE9:
         log(f"[bootloader] staged file has no image magic (got {data[:1].hex()!r})")
         return False
-    segs = data[1]
-    # esp_image_header_t: [0]=magic E9, [1]=segment_count, [2]=flash_mode |
-    # (flash_size << 4), [3]=flash_real_freq(dio|qio<<1)|freq<<4 ... The SIZE
-    # nibble lives in byte 2's high bits — reading byte 3 instead decodes the
-    # app/entry fields and silently passes a broken image. Verified against the
-    # prebuilt bootloader that boots (byte2=0x2f -> size 2=2MB-detect era, mode
-    # dio) and against one built with a wrong FLASHSIZE symbol (byte2=0x10 ->
-    # size 1=512K), which QEMU refuses to boot.
     declared_mode = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}.get(data[2] & 0xF)
-    declared_size = {0: "256K", 1: "512K", 2: "1M", 3: "2M", 4: "4MB",
-                     5: "8MB", 6: "16MB", 7: "32MB"}.get((data[2] >> 4) & 0xF, "?")
-    declared_freq = {0: "40m", 1: "26m", 2: "80m", 3: "80m"}.get(
-        (data[3] >> 4) & 3, "?")
-    log(f"[bootloader] header: segments={segs} mode={declared_mode} "
-        f"freq={declared_freq} size={declared_size}")
+    log(f"[bootloader] header: segments={data[1]} mode={declared_mode} "
+        f"raw={data[:4].hex()}")
     if declared_mode != flash_mode.lower():
         log(f"[bootloader] flash mode mismatch: asked {flash_mode}, got {declared_mode}")
         return False
-    if declared_size in ("256K", "512K", "1M", "2M"):
-        # Too small for the 4 MB image the assembler writes; QEMU compares the
-        # declared size against the file it is handed.
-        log(f"[bootloader] bootloader declares {declared_size} flash but the image "
-            f"is {flash_size}; the CONFIG_ESPTOOLPY_FLASHSIZE_* symbol did not apply")
-        return False
 
-    log(f"[bootloader] staged {out} ({out.stat().st_size} bytes, "
-        f"mode={declared_mode} freq={declared_freq} size={declared_size}, wdt=off)")
+    log(f"[bootloader] staged {out} ({len(data)} bytes, mode={declared_mode}, wdt=off)")
     return True
 
 

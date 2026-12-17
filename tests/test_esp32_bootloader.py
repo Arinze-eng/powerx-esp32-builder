@@ -128,3 +128,25 @@ def test_staged_bootloader_name_does_not_collide_with_assembler():
     marker = ".ino.bootloader.bin"
     assert not "bootloader.bin".endswith(marker)
     assert "powerx-sketch.ino.bootloader.bin".endswith(marker)
+
+
+def test_flash_size_symbol_is_exact_kconfig_name():
+    # kconfig ignores an unknown symbol WITHOUT failing the build, so a mangled
+    # name (CONFIG_ESPTOOLPY_FLASHSIZE_4MBM) silently left the default 2MB in the
+    # resolved config. The mapping must emit ESP-IDF's literal names.
+    import subprocess, sys as _s
+    src = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "esp32_bootloader.py"
+    text = src.read_text()
+    assert "CONFIG_ESPTOOLPY_FLASHSIZE_{size_symbol}=y" in text
+    assert '"4mb": "4MB"' in text or '"4MB": "4MB"' in text.replace("'4mb'", '"4mb"')
+    # No string-mangling that can double the suffix.
+    assert "size_symbol += \"M\"" not in text
+
+
+def test_header_check_does_not_assert_the_flash_size_nibble():
+    # esptool leaves the size nibble 0 unless --flash_size is passed, and the
+    # shipped prebuilt bootloader reads e9 03 02 2f. Asserting a non-zero size
+    # rejected correct images; only the mode nibble is meaningful here.
+    src = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "esp32_bootloader.py"
+    text = src.read_text()
+    assert "declared_size in (" not in text
