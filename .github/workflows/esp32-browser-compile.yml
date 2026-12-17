@@ -369,10 +369,15 @@ jobs:
             CHIP=$(echo "$fqbn" | cut -d: -f3)
             CORE_VER=$(ls "$HOME/.arduino15/packages/esp32/hardware/esp32" 2>/dev/null | tail -1)
             SDK_HDR="$HOME/.arduino15/packages/esp32/hardware/esp32/${CORE_VER}/tools/sdk/${CHIP}/dio_qspi/include/sdkconfig.h"
+            IDF_LOCAL=""
+            for cand in /tmp/esp-idf /opt/esp-idf /opt/esp-idf-v5; do
+              if [ -f "$cand/tools/idf.py" ]; then IDF_LOCAL="$cand"; break; fi
+            done
             python3 scripts/esp32_bootloader.py \
               --chip "$CHIP" \
               --out /tmp/powerx-sketch/bootloader.bin \
               --sdk-config "$SDK_HDR" \
+              ${IDF_LOCAL:+--idf-path "$IDF_LOCAL"} \
               --flash-mode dio --flash-freq 40m --flash-size 4MB \
               2>&1 | tee -a /tmp/compile.log
             bl_status=${PIPESTATUS[0]}

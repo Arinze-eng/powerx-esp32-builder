@@ -143,12 +143,25 @@ def _run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], log) -> int:
 
 
 def find_idf(explicit: str | None) -> str | None:
-    """An ESP-IDF checkout usable for building the bootloader."""
+    """An ESP-IDF checkout usable for building the bootloader.
+
+    Order: the caller's argument, then IDF_PATH, then the locations each lane
+    actually installs to. /tmp/esp-idf is where this repo's own "Setup ESP-IDF"
+    workflow step clones it; /opt/esp-idf and /opt/esp-idf-v5 are what the
+    published toolchain image and the server container use. A directory only
+    counts when tools/idf.py exists, so a half-checked-out tree cannot be used
+    and produce a subtly broken image.
+    """
     candidates = []
     if explicit:
         candidates.append(explicit)
     candidates.append(os.environ.get("IDF_PATH", ""))
-    candidates += ["/opt/esp-idf", "/opt/esp-idf-v5", os.path.expanduser("~/esp-idf")]
+    candidates += [
+        "/tmp/esp-idf",          # this repo's Setup ESP-IDF step
+        "/opt/esp-idf",          # toolchain image / server container
+        "/opt/esp-idf-v5",
+        os.path.expanduser("~/esp-idf"),
+    ]
     for cand in candidates:
         if cand and pathlib.Path(cand, "tools", "idf.py").is_file():
             return cand
