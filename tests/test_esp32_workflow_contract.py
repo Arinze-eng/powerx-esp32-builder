@@ -18,7 +18,9 @@ def test_arduino_core_install_provides_pyserial_for_bundled_esptool() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "apt-get install -y python3-serial" in text
     install = text.index("- name: Install Arduino ESP32 core")
-    next_step = text.index("- name: Install declared Arduino libraries")
+    # The step was renamed when it grew include resolution; the ordering this
+    # test guards (pyserial installed before anything runs esptool) is unchanged.
+    next_step = text.index("- name: Install Arduino libraries")
     assert install < text.index("python3-serial") < next_step
 
 

@@ -206,17 +206,36 @@ jobs:
             fi
           fi
 
-      - name: Install declared Arduino libraries
+      - name: Install Arduino libraries (declared + resolved from includes)
+        # The server lane resolves every #include against its bundled library
+        # pool before building, so an undeclared `#include <DHT.h>` still compiles
+        # there. Installing only what the request declared made the identical
+        # sketch die on Actions with "'DHT' does not name a type". Resolve the
+        # remaining headers against the Library Manager index here so the two
+        # lanes agree. A failed declared install is a warning, not a stop: one
+        # typo'd name should not lose the whole build when the rest resolve.
         run: |
           if [ "$(cat /tmp/powerx-mode)" = "arduino" ]; then
             python3 - <<'PY'
-          import json, subprocess
+          import json, pathlib, subprocess, sys
           payload = json.load(open('/tmp/powerx-request.json'))
-          for spec in payload.get('libraries') or []:
-              name = str(spec).split('@', 1)[0].strip()
-              if name:
-                  subprocess.run(['arduino-cli', 'lib', 'install', name], check=True)
+          declared = [str(s).split('@', 1)[0].strip()
+                      for s in (payload.get('libraries') or [])]
+          declared = [d for d in declared if d]
+          for name in declared:
+              proc = subprocess.run(['arduino-cli', 'lib', 'install', name],
+                                    capture_output=True, text=True)
+              if proc.returncode != 0:
+                  print(f"::warning::could not install declared library "
+                        f"'{name}': {(proc.stderr or proc.stdout).strip()[:200]}")
+          pathlib.Path('/tmp/powerx-declared.json').write_text(json.dumps(declared))
           PY
+            python3 scripts/esp32_libs.py \
+              --sketch-dir /tmp/powerx-sketch \
+              --core-dir "$HOME/.arduino15/packages/esp32/hardware/esp32" \
+              --declared /tmp/powerx-declared.json \
+              --out /tmp/powerx-resolved-libs.json \
+              --install || echo "::warning::library resolution failed; continuing"
           fi
 
       - name: Setup ESP-IDF
@@ -345,13 +364,32 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
+      # Espressif QEMU is ~50 MB per architecture and the script re-downloads it
+      # on every cold work-root. Caching the unpacked tree skips both the fetch
+      # and the xz decompress; the key carries QEMU_RELEASE so a version bump in
+      # scripts/esp32_qemu_boot.py misses deliberately instead of serving a stale
+      # binary whose machine names no longer match.
+      - name: Restore Espressif QEMU
+        if: steps.build.outputs.status == '0'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/powerx-qemu/qemu
+          key: >-
+            qemu-${{ runner.os }}-esp-develop-9.2.2-20261109-v1
+
       - name: Install QEMU runtime libraries
         if: steps.build.outputs.status == '0'
         continue-on-error: true
         run: |
           sudo apt-get update
+          # libasound2t64 is the Ubuntu 24.04 package name; older images still
+          # ship libasound2. Installing only one of them fails the other, and
+          # this step is marked continue-on-error, so a renamed package silently
+          # left QEMU unable to start. Try both and let esp32_qemu_boot.py's own
+          # ldd check report anything genuinely missing.
           sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 libsdl2-2.0-0 \
-            libsamplerate0 libsndfile1 libpulse0 libasound2t64
+            libsamplerate0 libsndfile1 libpulse0 \
+            && (sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2)
 
       - name: Boot the firmware in Espressif QEMU
         # Runs only after a good build. The UART output is the ESP32 serial
@@ -412,7 +450,7 @@ jobs:
                   except ValueError:
                       boot_result = {}
                   for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error',
-                              'program_gpio', 'program_reset'):
+                              'program_gpio', 'program_reset', 'program_panic'):
                       if key in boot_result:
                           result[key] = boot_result[key]
           pathlib.Path('result.json').write_text(json.dumps(result))

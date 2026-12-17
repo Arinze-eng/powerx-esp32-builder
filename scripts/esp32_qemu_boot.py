@@ -158,6 +158,56 @@ RESET_BANNER_RE = re.compile(r"rst:0x([0-9a-fA-F]+)\s*\(([A-Z0-9_]+)\)")
 BOOT_PREAMBLE_MARK = "ets Jul 29 2019"
 
 
+# A guest that traps prints a backtrace and stops; with `-no-reboot` it does not
+# loop, so nothing resets and analyse_resets() reports None. That left runs like
+# esp32-simulate-blink2-05 packaging as success=True while the transcript ended
+# "Guru Meditation Error ... EXCVADDR: 0x00000000" — a dead board presented as a
+# working one. Surface the trap as data instead.
+PANIC_RE = re.compile(r"Guru Meditation Error|abort\(\)|assert failed:|Stack canary|Cache execution startup error")
+EXCCAUSE_RE = re.compile(r"EXCCAUSE:\s*0x([0-9a-fA-F]+)")
+EXCVADDR_RE = re.compile(r"EXCVADDR:\s*0x([0-9a-fA-F]+)")
+MEPC_RE = re.compile(r"MEPC\s*:\s*0x([0-9a-fA-F]+)")
+# Xtensa / RISC-V exception causes worth naming for the user.
+EXCEPTION_CAUSES = {
+    0x0: "IllegalInstruction", 0x1: "Syscall", 0x2: "InstructionFetchError",
+    0x3: "LoadStoreError", 0x6: "IntegerDivideByZero", 0x7: "UnknownCause",
+    0x8: "Privileged", 0x9: "LoadAlignment", 0xA: "StoreAlignment",
+    0xC: "InstrPIFDataError", 0xD: "LoadStorePIFDataError",
+    0xE: "LoadStorePIFAddrError", 0x10: "InstructionMMUFault",
+    0x14: "InstrCacheError", 0x15: "LoadStoreCacheError",
+}
+
+
+def analyse_panic(text):
+    """Describe the first fatal trap in a transcript, or None if there was none.
+
+    Returns {reason, exccause, excname, excvaddr, mepc, line}. `line` is the
+    panic line itself, which usually names the failing file and function and is
+    what makes the difference between "it crashed" and "it crashed here".
+    """
+    if not text:
+        return None
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if not PANIC_RE.search(line):
+            continue
+        # Look for register values in the dump that follows the panic banner.
+        window = "\n".join(lines[index:index + 20])
+        cause = EXCCAUSE_RE.search(window)
+        addr = EXCVADDR_RE.search(window)
+        mepc = MEPC_RE.search(window)
+        code = int(cause.group(1), 16) if cause else None
+        return {
+            "reason": line.strip(),
+            "exccause": code,
+            "excname": EXCEPTION_CAUSES.get(code) if code is not None else None,
+            "excvaddr": f"0x{addr.group(1)}" if addr else None,
+            "mepc": f"0x{mepc.group(1)}" if mepc else None,
+            "index": index,
+        }
+    return None
+
+
 def analyse_resets(text):
     """Summarise the reset banners in a UART transcript.
 
@@ -830,8 +880,9 @@ def run_qemu(
     # Pin events are read from the collapsed text: the surviving first-boot output
     # and any real prints between resets still carry them.
     reset = analyse_resets(cleaned)
+    panic = analyse_panic(cleaned)
     cleaned = collapse_reboot_banners(cleaned)[-OUTPUT_LIMIT:]
-    return cleaned, completed.returncode, gpio_events_from_serial(cleaned), reset
+    return cleaned, completed.returncode, gpio_events_from_serial(cleaned), reset, panic
 
 
 def boot_image(
@@ -845,7 +896,7 @@ def boot_image(
 ) -> dict:
     """Build the flash image, boot it and return the program_* result keys."""
     outcome: dict = {"program_runner": None, "program_stdout": "", "program_exit": None,
-                     "program_error": None, "program_gpio": []}
+                     "program_error": None, "program_gpio": [], "program_panic": None}
     try:
         chip = chip_for_fqbn(fqbn)
         if chip not in QEMU_MACHINES:
@@ -866,7 +917,7 @@ def boot_image(
         missing = missing_shared_libraries(qemu_binary)
         if missing:
             raise BootError("QEMU shared libraries not installed: " + ", ".join(missing))
-        text, code, pins, reset = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
+        text, code, pins, reset, panic = run_qemu(image, chip, qemu_binary, seconds, work_root / "run")
     except (BootError, OSError, subprocess.SubprocessError, KeyError) as error:
         outcome["program_error"] = str(error)
         return outcome
@@ -874,6 +925,11 @@ def boot_image(
                    program_gpio=pins)
     if reset is not None:
         outcome["program_reset"] = reset
+    if panic is not None:
+        # The transcript keeps the whole backtrace; this field lets the UI say
+        # "the sketch crashed (IntegerDivideByZero)" instead of showing a board
+        # that silently stopped responding.
+        outcome["program_panic"] = {k: v for k, v in panic.items() if k != "index"}
     return outcome
 
 

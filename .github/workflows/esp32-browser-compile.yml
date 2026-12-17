@@ -199,17 +199,36 @@ jobs:
                         fi
             fi
 
-      - name: Install declared Arduino libraries
+      - name: Install Arduino libraries (declared + resolved from includes)
+        # The server lane resolves every #include against its bundled library
+        # pool before building, so an undeclared `#include <DHT.h>` still compiles
+        # there. Installing only what the request declared made the identical
+        # sketch die on Actions with "'DHT' does not name a type". Resolve the
+        # remaining headers against the Library Manager index here so the two
+        # lanes agree. A failed declared install is a warning, not a stop: one
+        # typo'd name should not lose the whole build when the rest resolve.
         run: |
           if [ "$(cat /tmp/powerx-mode)" = "arduino" ]; then
             python3 - <<'PY'
-          import json, subprocess
+          import json, pathlib, subprocess, sys
           payload = json.load(open('/tmp/powerx-request.json'))
-          for spec in payload.get('libraries') or []:
-              name = str(spec).split('@', 1)[0].strip()
-              if name:
-                  subprocess.run(['arduino-cli', 'lib', 'install', name], check=True)
+          declared = [str(s).split('@', 1)[0].strip()
+                      for s in (payload.get('libraries') or [])]
+          declared = [d for d in declared if d]
+          for name in declared:
+              proc = subprocess.run(['arduino-cli', 'lib', 'install', name],
+                                    capture_output=True, text=True)
+              if proc.returncode != 0:
+                  print(f"::warning::could not install declared library "
+                        f"'{name}': {(proc.stderr or proc.stdout).strip()[:200]}")
+          pathlib.Path('/tmp/powerx-declared.json').write_text(json.dumps(declared))
           PY
+            python3 scripts/esp32_libs.py \
+              --sketch-dir /tmp/powerx-sketch \
+              --core-dir "$HOME/.arduino15/packages/esp32/hardware/esp32" \
+              --declared /tmp/powerx-declared.json \
+              --out /tmp/powerx-resolved-libs.json \
+              --install || echo "::warning::library resolution failed; continuing"
           fi
 
       - name: Setup ESP-IDF
