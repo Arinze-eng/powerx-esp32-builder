@@ -327,6 +327,7 @@ jobs:
           exit "$status"
 
       - name: Extract compile-only canvas trace
+        id: trace
         if: steps.build.outputs.status == '0'
         continue-on-error: true
         run: |
@@ -334,11 +335,13 @@ jobs:
           # Arduino calls and explicit PX markers. The browser replays these
           # events into its existing component models; no server QEMU is run.
           python3 scripts/esp32_source_trace.py /tmp/powerx-sketch > /tmp/powerx-trace.json
+          python3 -c "import json; json.load(open('/tmp/powerx-trace.json'))"
 
       - name: Package compile result
         if: always()
         env:
           BUILD_STATUS: ${{ steps.build.outputs.status }}
+          TRACE_OUTCOME: ${{ steps.trace.outcome }}
         run: |
           python3 - <<'PY'
           import base64, glob, json, os, pathlib
@@ -369,12 +372,19 @@ jobs:
                   result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()
                   result['binary_type'] = 'bin'
               trace = pathlib.Path('/tmp/powerx-trace.json')
-              if trace.is_file():
+              if os.environ.get('TRACE_OUTCOME') == 'success' and trace.is_file():
                   try:
-                      result['program_gpio'] = json.loads(trace.read_text(encoding='utf-8'))
+                      events = json.loads(trace.read_text(encoding='utf-8'))
+                      if not isinstance(events, list) or len(events) > 400:
+                          raise ValueError('invalid trace event array')
+                      result['program_gpio'] = events
+                      result['program_trace'] = {'version': 1, 'source': 'compile_source_literal', 'events': events}
+                      result['trace_valid'] = True
                   except ValueError:
-                      result['program_gpio'] = []
-              result['trace_mode'] = 'compile_only_source'
+                      result['trace_valid'] = False
+              else:
+                  result['trace_valid'] = False
+              result['trace_mode'] = 'compile_only_source' if result.get('trace_valid') else 'unavailable'
           pathlib.Path('result.json').write_text(json.dumps(result))
           PY
 

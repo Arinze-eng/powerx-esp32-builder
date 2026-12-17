@@ -44,3 +44,19 @@ def test_liquid_crystal_i2c_literal_print_is_replayed(tmp_path):
     )
     events = extract_source_trace(tmp_path)
     assert events == [{"at": 0.0, "op": "LCD_TEXT", "pin": 0x27, "args": ["SEVMTE8="]}]
+
+
+def test_strings_are_not_corrupted_and_source_order_does_not_invent_timing(tmp_path):
+    (tmp_path / "powerx-sketch.ino").write_text(
+        'const char* url = "https://host/path/*literal*/";\n'
+        'PX_GPIO(2, HIGH);\nPX_GPIO(4, 0);\n// digitalWrite(9, HIGH)\n',
+        encoding="utf-8",
+    )
+    events = extract_source_trace(tmp_path)
+    assert [(e["pin"], e["args"][0]) for e in events] == [(2, "1"), (4, "0")]
+    assert all(event["at"] == 0.0 for event in events)
+
+
+def test_px_gpio_rejects_non_boolean_numeric_values(tmp_path):
+    (tmp_path / "powerx-sketch.ino").write_text("PX_GPIO(2, 2);\nPX_GPIO(4, LOW);\n")
+    assert extract_source_trace(tmp_path) == [{"at": 0.0, "op": "GPIO", "pin": 4, "args": ["0"]}]

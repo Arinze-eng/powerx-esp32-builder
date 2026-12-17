@@ -25,6 +25,40 @@ _LCD_DECL = re.compile(r"LiquidCrystal_I2C\s+([A-Za-z_]\w*)\s*\(\s*(0x[0-9a-f]+|
 _LCD_PRINT = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*print\s*\(\s*\"((?:\\.|[^\"])*)\"\s*\)", re.I)
 
 
+def _mask_comments(text: str) -> str:
+    """Blank C/C++ comments without touching quoted strings or line positions."""
+    out = list(text)
+    i = 0
+    quote = ""
+    while i < len(text):
+        if quote:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == quote:
+                quote = ""
+            i += 1
+            continue
+        if text[i] in ("'", '"'):
+            quote = text[i]
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = len(text) if j < 0 else j
+            for k in range(i, j): out[k] = " "
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = len(text) if j < 0 else j + 2
+            for k in range(i, j):
+                if out[k] != "\n": out[k] = " "
+            i = j
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _number(value: str) -> int | None:
     try:
         return int(value.strip(), 0)
@@ -46,8 +80,9 @@ def extract_source_trace(root: pathlib.Path) -> list[dict[str, Any]]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Remove comments so examples in prose cannot become hardware events.
-        text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+        # Remove comments so examples in prose cannot become hardware events;
+        # preserve URLs and comment-like sequences inside string literals.
+        text = _mask_comments(text)
         lcd_addresses = {m.group(1): _number(m.group(2)) for m in _LCD_DECL.finditer(text)}
         for line_no, line in enumerate(text.splitlines()):
             for match in _LCD_PRINT.finditer(line):
@@ -82,7 +117,9 @@ def extract_source_trace(root: pathlib.Path) -> list[dict[str, Any]]:
                 pin = _number(args[0]) if args else None
                 if pin is None: continue
                 if kind == "GPIO" and len(args) == 2:
-                    event = _event(0, "GPIO", pin, ["1" if _number(args[1]) else "0"])
+                    value = args[1].strip().upper()
+                    numeric = _number(args[1])
+                    event = _event(0, "GPIO", pin, ["1" if value == "HIGH" or numeric == 1 else "0"]) if value in {"HIGH", "LOW"} or numeric in {0, 1} else None
                 elif kind == "PWM" and len(args) == 2:
                     duty = _number(args[1]); event = _event(0, "PWM_CHANGE", pin, ["1000", str(duty)]) if duty is not None else None
                 elif kind == "PULL" and len(args) == 2 and args[1].lower() in {"up", "down", "off"}:
@@ -106,10 +143,12 @@ def extract_source_trace(root: pathlib.Path) -> list[dict[str, Any]]:
                 if event: records.append((line_no, event))
     if not records:
         return []
-    span = max(1, len(records) - 1)
     out: list[dict[str, Any]] = []
-    for index, (_line, event) in enumerate(records[:MAX_EVENTS]):
-        event["at"] = round(index / span * 10.0, 3)
+    # These are compile-time source hints, not an execution trace. Assigning
+    # times by lexical order falsely implies runtime scheduling; replay uses a
+    # simultaneous zero-time preview unless a future runtime trace proves time.
+    for _line, event in records[:MAX_EVENTS]:
+        event["at"] = 0.0
         out.append(event)
     return out
 
