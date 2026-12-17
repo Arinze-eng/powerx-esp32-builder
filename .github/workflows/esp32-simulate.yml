@@ -18,6 +18,12 @@ permissions:
 env:
   IDF_VERSION: v5.2.2
 
+# Same per-job serialisation as the compile lanes: a retry must supersede the
+# run it is retrying rather than race it for `esp32-simulate-<job_id>`.
+concurrency:
+  group: esp32-simulate-${{ inputs.job_id }}
+  cancel-in-progress: true
+
 jobs:
   compile:
     runs-on: ubuntu-latest

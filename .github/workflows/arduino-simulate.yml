@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# Per-job serialisation: a retried dispatch cancels the run it supersedes so
+# only one run can publish `arduino-simulate-<job_id>`.
+concurrency:
+  group: arduino-simulate-${{ inputs.job_id }}
+  cancel-in-progress: true
+
 jobs:
   simulate:
     runs-on: ubuntu-latest

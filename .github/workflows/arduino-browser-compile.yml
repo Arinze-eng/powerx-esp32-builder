@@ -15,6 +15,14 @@ on:
 permissions:
   contents: read
 
+# Serialise per PowerX job id so a backend retry supersedes the run it is
+# retrying instead of racing it for the same `arduino-compile-<job_id>`
+# artifact. Without this, a retried dispatch and the still-running original
+# both burned a runner and the caller received whichever finished last.
+concurrency:
+  group: arduino-compile-${{ inputs.job_id }}
+  cancel-in-progress: true
+
 jobs:
   compile:
     runs-on: ubuntu-latest

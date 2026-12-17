@@ -23,6 +23,12 @@ permissions:
 env:
   PYTHONUNBUFFERED: "1"
 
+# Per-job serialisation: a retried dispatch cancels the run it supersedes so
+# only one run can publish `raspberry-pi-compile-<job_id>`.
+concurrency:
+  group: raspberry-pi-compile-${{ inputs.job_id }}
+  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: ubuntu-latest

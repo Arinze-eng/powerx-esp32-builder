@@ -18,10 +18,36 @@ permissions:
 env:
   IDF_VERSION: v5.2.2
 
+# One run per PowerX job id. The backend retries a dispatch whenever its own
+# poll window elapses (see POWERX_MAX_S in the powerx repo), and without this
+# group a retry started a SECOND compile for the same job while the first was
+# still holding a runner and installing the ~1.5 GB ESP32 core. The retry then
+# raced the original for the `esp32-compile-<job_id>` artifact name, both runs
+# burned a runner, and the AI saw whichever one finished last -- sometimes a
+# stale success from code it had already replaced.
+#
+# `cancel-in-progress: true` makes a retry authoritative: the superseded run is
+# killed, so exactly one run can ever publish this job's artifact. Distinct job
+# ids keep distinct groups, so unrelated users still compile in parallel.
+#
+# The group deliberately uses `inputs.job_id` and NOT `github.ref`: every
+# dispatch targets the same branch, so a ref-keyed group would serialise the
+# whole feature across all users and turn a busy queue into a long stall.
+concurrency:
+  group: esp32-compile-${{ inputs.job_id }}
+  cancel-in-progress: true
+
 jobs:
   compile:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Keep this BELOW the backend's poll budget (POWERX_MAX_S, currently 20 min).
+    # While this was 30 min the backend abandoned slow builds at 20 min and
+    # reported "did not upload a result", so the AI believed the build had died,
+    # patched nothing, and dispatched again -- against a run that was still
+    # alive. 25 min sits under the backend cap but still covers a cold cache
+    # (core install 60-180 s + full ESP-IDF install + app build), so a genuine
+    # build now finishes and reports instead of being orphaned.
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -417,12 +443,42 @@ jobs:
         env:
           BUILD_STATUS: ${{ steps.build.outputs.status }}
           TRACE_OUTCOME: ${{ steps.trace.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           python3 - <<'PY'
           import base64, glob, json, os, pathlib
-          status = int(os.environ.get('BUILD_STATUS') or '1')
-          stdout = pathlib.Path('/tmp/compile.log').read_text(errors='replace') if pathlib.Path('/tmp/compile.log').exists() else ''
-          diagnostic = stdout[-12000:] if stdout else 'No compiler output was captured.'
+          log_path = pathlib.Path('/tmp/compile.log')
+          stdout = log_path.read_text(errors='replace') if log_path.exists() else ''
+          build_status = os.environ.get('BUILD_STATUS')
+          build_outcome = os.environ.get('BUILD_OUTCOME') or ''
+          job_status = os.environ.get('JOB_STATUS') or ''
+          # `steps.build.outputs.status` is empty when the build step never ran to
+          # completion -- a cancelled run, a 25-minute timeout, or a crash in an
+          # earlier step (toolchain install, library resolution, bootloader).
+          # Treating that as a plain failure produced "No compiler output was
+          # captured.", which told the AI nothing and left it retrying blind.
+          # Distinguish the three cases so the caller gets something actionable.
+          if build_status is None or build_status == '':
+              if job_status == 'cancelled':
+                  stage = 'the run was cancelled before the build step finished'
+              elif build_outcome in ('failure', 'cancelled'):
+                  stage = 'the build step ended without reporting a status'
+              else:
+                  stage = 'the build step never ran'
+              # Everything the earlier steps wrote lives here, and it is the only
+              # way a caller can see WHICH step broke (core install, library
+              # resolution, bootloader build, target setup).
+              status = 1
+              build_failure_reason = f'ESP32 workflow did not reach a compile result: {stage}.'
+          else:
+              status = int(build_status)
+              build_failure_reason = 'ESP32 GitHub Actions compile failed.'
+          diagnostic = stdout[-12000:] if stdout else (
+              f'No compiler output was captured ({build_failure_reason}). '
+              'The failure happened before the compile step wrote its log -- '
+              'inspect the Actions run log for this job.'
+          )
           result = {
               'success': status == 0,
               'hex_content': None,
@@ -430,7 +486,15 @@ jobs:
               'binary_type': None,
               'stdout': stdout,
               'stderr': '' if status == 0 else stdout,
-              'error': None if status == 0 else f'ESP32 GitHub Actions compile failed.\n{diagnostic}',
+              'error': None if status == 0 else f'{build_failure_reason}\n{diagnostic}',
+              # Machine-readable terminal state: the backend and the AI can tell a
+              # real compile error from a cancelled/timed-out/infrastructure run
+              # without parsing prose.
+              'build_status': 'success' if status == 0 else 'failed',
+              'failure_stage': None if status == 0 else (
+                  'cancelled' if job_status == 'cancelled' else
+                  'pre_build' if not build_status else 'compile'
+              ),
           }
           if status == 0:
               merged = pathlib.Path('/tmp/powerx-merged.bin')
@@ -442,6 +506,8 @@ jobs:
                   binary = max(candidates, key=lambda p: p.stat().st_size) if candidates else None
               if binary is None:
                   result['success'] = False
+                  result['build_status'] = 'failed'
+                  result['failure_stage'] = 'packaging'
                   result['error'] = f'ESP32 compile produced no binary.\n{diagnostic}'
               else:
                   result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()

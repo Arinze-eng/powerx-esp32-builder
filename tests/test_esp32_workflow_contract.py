@@ -68,3 +68,57 @@ def test_root_sketch_is_renamed_to_the_single_ino_the_builder_compiles() -> None
     """
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "root_sketches[0].rename(sketch / 'powerx-sketch.ino')" in text
+
+
+def test_workflow_serialises_per_powerx_job_id() -> None:
+    """A backend retry must supersede the run it retries, not race it.
+
+    Without a per-job concurrency group, a retried dispatch started a SECOND
+    compile while the first still held a runner, and both contended for the
+    same `esp32-compile-<job_id>` artifact name. Grouping by `github.ref`
+    instead would serialise every user's build against all others.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "concurrency:" in text
+    assert "group: esp32-compile-${{ inputs.job_id }}" in text
+    assert "cancel-in-progress: true" in text
+    assert "group: esp32-compile-${{ github.ref }}" not in text
+
+
+def test_job_timeout_stays_under_the_backend_poll_budget() -> None:
+    """The workflow must finish BEFORE the caller stops polling for it.
+
+    The backend (powerx, github_actions_compile._MAX_S) polls until the builder
+    uploads result.json. When the workflow's own timeout was 30 min and the
+    backend gave up at 20, every slow build was abandoned mid-flight: the caller
+    reported "did not upload a result", the AI concluded the build had died, and
+    it dispatched a fresh run against work that was still executing.
+
+    Both sides are now reconciled -- workflow 25 min, backend 30 min -- so the
+    job always reaches a terminal state and reports before the poll window
+    closes. This test pins the workflow side of that contract.
+    """
+    import re
+
+    text = WORKFLOW.read_text(encoding="utf-8")
+    match = re.search(r"^\s+timeout-minutes:\s*(\d+)\s*$", text, re.MULTILINE)
+    assert match, "workflow no longer declares a job timeout"
+    # 25 min, comfortably inside the backend's 30 min budget.
+    assert int(match.group(1)) < 30, "job timeout must leave headroom under the backend poll budget"
+
+
+def test_package_step_distinguishes_cancelled_and_pre_build_failures() -> None:
+    """An empty steps.build.outputs.status must not collapse into one message.
+
+    When a run was cancelled or died before the compile step, the packager used
+    to report only "No compiler output was captured." with no indication of
+    which phase failed, so the AI could not tell a code error from an
+    infrastructure problem and retried blindly. The result now carries a
+    machine-readable `build_status`/`failure_stage`.
+    """
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "BUILD_OUTCOME: ${{ steps.build.outcome }}" in text
+    assert "JOB_STATUS: ${{ job.status }}" in text
+    assert "'build_status': 'success' if status == 0 else 'failed'" in text
+    assert "'failure_stage': None if status == 0 else (" in text
+    assert "the run was cancelled before the build step finished" in text
