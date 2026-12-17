@@ -326,28 +326,14 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
-      - name: Install QEMU runtime libraries
+      - name: Extract compile-only canvas trace
         if: steps.build.outputs.status == '0'
         continue-on-error: true
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 libsdl2-2.0-0 \
-            libsamplerate0 libsndfile1 libpulse0 libasound2t64
-
-      - name: Boot the firmware in Espressif QEMU
-        # Runs only after a good build. The UART output is the ESP32 serial
-        # monitor. A failure here must not fail the compile itself.
-        if: steps.build.outputs.status == '0'
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          fqbn=$(python3 -c "import json; print(json.load(open('/tmp/powerx-request.json'))['board_fqbn'])")
-          timeout 240 python3 scripts/esp32_qemu_boot.py \
-            --mode "$(cat /tmp/powerx-mode)" \
-            --fqbn "$fqbn" \
-            --seconds 20 \
-            --work-root /tmp/powerx-qemu \
-            --out /tmp/qemu-boot.json
+          # This is deliberately not an emulator. It extracts only literal
+          # Arduino calls and explicit PX markers. The browser replays these
+          # events into its existing component models; no server QEMU is run.
+          python3 scripts/esp32_source_trace.py /tmp/powerx-sketch > /tmp/powerx-trace.json
 
       - name: Package compile result
         if: always()
@@ -382,18 +368,13 @@ jobs:
               else:
                   result['binary_content'] = base64.b64encode(binary.read_bytes()).decode()
                   result['binary_type'] = 'bin'
-              # Serial output from the QEMU boot. Missing or unreadable boot
-              # data just means no program output, never a failed compile.
-              boot = pathlib.Path('/tmp/qemu-boot.json')
-              if boot.is_file():
+              trace = pathlib.Path('/tmp/powerx-trace.json')
+              if trace.is_file():
                   try:
-                      boot_result = json.loads(boot.read_text(encoding='utf-8'))
+                      result['program_gpio'] = json.loads(trace.read_text(encoding='utf-8'))
                   except ValueError:
-                      boot_result = {}
-                  for key in ('program_runner', 'program_stdout', 'program_exit', 'program_error',
-                              'program_gpio', 'program_reset'):
-                      if key in boot_result:
-                          result[key] = boot_result[key]
+                      result['program_gpio'] = []
+              result['trace_mode'] = 'compile_only_source'
           pathlib.Path('result.json').write_text(json.dumps(result))
           PY
 

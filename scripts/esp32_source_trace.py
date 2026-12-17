@@ -1,0 +1,109 @@
+"""Extract deterministic PowerX canvas events from an ESP32 source tree.
+
+This is intentionally a conservative compile-time preview, not an emulator. It
+captures literal calls and explicit PX markers; dynamic values must be emitted
+by the sketch as PX markers and cannot be guessed from source safely.
+"""
+from __future__ import annotations
+
+import pathlib
+import re
+from typing import Any
+
+MAX_EVENTS = 400
+MAX_BYTES = 512
+
+_CALLS = re.compile(
+    r"\b(digitalWrite|analogWrite|pinMode)\s*\(\s*(\d+)\s*,\s*([^\)]+)\)", re.I
+)
+_PX = re.compile(r"\bPX_(GPIO|PWM|PULL|TONE|ANALOG)\s*\(\s*([^\)]*)\)", re.I)
+_DISP_CTRL = re.compile(r"\bPX_DISP_CTRL\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*(0x[0-9a-f]+|\d+)\s*\)", re.I)
+_DISP_BYTES = re.compile(r"\bPX_DISP_BYTES\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*\)", re.I)
+_I2C = re.compile(r"\bPX_I2C_WRITE\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*\{([^}]*)\}\s*\)", re.I)
+
+
+def _number(value: str) -> int | None:
+    try:
+        return int(value.strip(), 0)
+    except ValueError:
+        return None
+
+
+def _event(at: float, op: str, pin: int, args: list[str]) -> dict[str, Any] | None:
+    if pin < 0 or pin > 127 or not args or len(args) > MAX_BYTES:
+        return None
+    return {"at": round(max(0.0, min(10.0, at)), 3), "op": op, "pin": pin, "args": args}
+
+
+def extract_source_trace(root: pathlib.Path) -> list[dict[str, Any]]:
+    records: list[tuple[int, dict[str, Any]]] = []
+    files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".ino", ".h", ".hpp", ".c", ".cc", ".cpp"})
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Remove comments so examples in prose cannot become hardware events.
+        text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+        for line_no, line in enumerate(text.splitlines()):
+            for match in _DISP_CTRL.finditer(line):
+                addr, value = _number(match.group(1)), _number(match.group(2))
+                if addr is not None and value is not None:
+                    event = _event(0, "I2C_DISP", addr & 0x7F, [str(value & 0xFF | 0x100)])
+                    if event: records.append((line_no, event))
+            for match in _DISP_BYTES.finditer(line):
+                addr, count = _number(match.group(1)), _number(match.group(3))
+                values = [_number(x) for x in match.group(2).split(",") if x.strip()]
+                if addr is not None and count is not None and len(values) >= count and all(v is not None for v in values[:count]):
+                    event = _event(0, "I2C_DISP", addr & 0x7F, [str(int(v) & 0xFF) for v in values[:count]])
+                    if event: records.append((line_no, event))
+            for match in _I2C.finditer(line):
+                addr = _number(match.group(1))
+                values = [_number(x) for x in match.group(2).split(",") if x.strip()]
+                if addr is not None and values and all(v is not None for v in values):
+                    event = _event(0, "I2C_DISP", addr & 0x7F, [str(int(v) & 0xFF) for v in values])
+                    if event: records.append((line_no, event))
+            for match in _PX.finditer(line):
+                args = [x.strip() for x in match.group(2).split(",")]
+                kind = match.group(1).upper()
+                pin = _number(args[0]) if args else None
+                if pin is None: continue
+                if kind == "GPIO" and len(args) == 2:
+                    event = _event(0, "GPIO", pin, ["1" if _number(args[1]) else "0"])
+                elif kind == "PWM" and len(args) == 2:
+                    duty = _number(args[1]); event = _event(0, "PWM_CHANGE", pin, ["1000", str(duty)]) if duty is not None else None
+                elif kind == "PULL" and len(args) == 2 and args[1].lower() in {"up", "down", "off"}:
+                    event = _event(0, "GPIO_SETUP", pin, ["in", "pud_" + args[1].lower()])
+                elif kind == "TONE" and len(args) == 2 and _number(args[1]) is not None:
+                    event = _event(0, "PWM_START", pin, [str(_number(args[1])), "50"])
+                elif kind == "ANALOG" and len(args) == 2 and _number(args[1]) is not None:
+                    event = _event(0, "ANALOG_VOLTAGE", pin, [str(_number(args[1]))])
+                else: event = None
+                if event: records.append((line_no, event))
+            for match in _CALLS.finditer(line):
+                pin, value = int(match.group(2)), match.group(3).strip()
+                if match.group(1).lower() == "digitalwrite" and value in {"HIGH", "LOW", "1", "0"}:
+                    event = _event(0, "GPIO", pin, ["1" if value in {"HIGH", "1"} else "0"])
+                elif match.group(1).lower() == "analogwrite" and _number(value) is not None:
+                    event = _event(0, "PWM_CHANGE", pin, ["1000", str(round(int(_number(value)) * 100 / 255))])
+                elif match.group(1).lower() == "pinmode" and value in {"INPUT_PULLUP", "INPUT_PULLDOWN", "INPUT"}:
+                    pull = {"INPUT_PULLUP": "pud_up", "INPUT_PULLDOWN": "pud_down", "INPUT": "pud_off"}[value]
+                    event = _event(0, "GPIO_SETUP", pin, ["in", pull])
+                else: event = None
+                if event: records.append((line_no, event))
+    if not records:
+        return []
+    span = max(1, len(records) - 1)
+    out: list[dict[str, Any]] = []
+    for index, (_line, event) in enumerate(records[:MAX_EVENTS]):
+        event["at"] = round(index / span * 10.0, 3)
+        out.append(event)
+    return out
+
+
+if __name__ == "__main__":
+    import argparse, json
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=pathlib.Path)
+    args = parser.parse_args()
+    print(json.dumps(extract_source_trace(args.root)))

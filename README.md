@@ -12,57 +12,28 @@ The Raspberry Pi workflow accepts these board kinds:
 - Linux: `raspberry-pi-zero`, `raspberry-pi-1`, `raspberry-pi-2`, `raspberry-pi-3`, `raspberry-pi-4`, and `raspberry-pi-5`. Their target is `raspberry-pi:linux:<board-kind>` and their language is `python`.
 - Microcontrollers: `raspberry-pi-pico` and `pi-pico-w`. Their targets are `rp2040:rp2040:rpipico`, `arduino:mbed_rp2040:pico`, or `rp2040:rp2040:rpipicow`; languages are `arduino` or `micropython`.
 
-## ESP32 serial output and QEMU boot
+## ESP32 compile-only canvas trace
 
-After a successful ESP32 build, `esp32-browser-compile.yml` boots the firmware in Espressif QEMU for 20 seconds (`scripts/esp32_qemu_boot.py`) and returns what the board prints on UART0. Its result artifact `esp32-compile-<job_id>` adds these keys to `result.json`:
+After a successful ESP32 build, `esp32-browser-compile.yml` assembles the
+flashable image and extracts a bounded source trace with
+`scripts/esp32_source_trace.py`. It does **not** boot the firmware, install a
+QEMU runtime, or run server-side QEMU. PowerX replays the trace in the browser,
+using the same PinManager and I2C component listeners used by the live engine.
+The artifact contains the normal `binary_content` plus `program_gpio` events
+and `trace_mode: "compile_only_source"`.
 
-- `program_runner`: `espressif-qemu-9.2.2` when the boot ran, otherwise absent or null.
-- `program_stdout`: UART output (ROM boot log plus the sketch's `Serial` output), the last 60000 characters.
-- `program_exit`: `124` means the firmware was still running when the window closed, which is expected for a loop. Other values are QEMU's exit code.
-- `program_error`: why the boot was skipped (unsupported chip, flash too large, QEMU download or library failure).
+The trace captures literal `digitalWrite`, `analogWrite`, and pull-mode calls,
+as well as explicit `PX_GPIO`, `PX_PWM`, `PX_PULL`, `PX_TONE`, `PX_ANALOG`,
+`PX_DISP_CTRL`, `PX_DISP_BYTES`, and `PX_I2C_WRITE` markers. I2C bytes are
+delivered through the existing browser bus models, so supported SSD1306 OLEDs,
+PCF8574 HD44780 LCD backpacks, and other wired write-only devices can animate.
+Sensor values supplied by the PowerX canvas remain compile-time shims and are
+not falsely presented as measurements executed by an emulator.
 
-Chips: ESP32 (`esp32`), ESP32-S3, ESP32-C3, ESP32-C6 and ESP32-H2 boot. ESP32-S2 is not in this QEMU release and is reported as not booted. Arduino images are assembled from the exported bootloader, partition table, boot_app0 and app at the Arduino-ESP32 offsets. ESP-IDF images boot from the `idf.py merge-bin` output.
-
-The boot is best effort: a failure never fails the compile.
-
-### Sensor and display models do not exist in the QEMU boot
-
-`scripts/esp32_qemu_boot.py` is a pure UART capture: it boots the image and
-returns what the board prints. Nothing is attached to the emulated I2C bus.
-A sketch that probes for a device therefore behaves exactly as it would on a
-bare board with nothing wired:
-
-- `bmp.begin()` / `mpu.begin()` return false and the driver reports `init FAILED`;
-- `dht.readTemperature()` returns NaN;
-- an OLED sketch still reaches `SSD1306 init OK` only because
-  `Adafruit_SSD1306::begin()` accepts the address without a device answering —
-  the display simply stays black.
-
-The sensor models live on the live browser bridge instead
-(`backend/app/services/esp32_i2c_slaves.py`, wired by the project's own parts).
-Do not read a `*_FAILED` line from the Actions lane as a compiler or workflow
-bug: it means the project did not wire that part.
-
-### `analogRead()` stalls the emulated core
-
-The SAR/ADC peripheral is not emulated, so a conversion never completes and the
-sketch blocks in it. The interrupt watchdog then fires:
-
-```
-Guru Meditation Error: Core 1 panic'ed (Interrupt wdt timeout on CPU1)
-```
-
-The register dump shows `SAR : 0x0000001a`, the ADC's SAR unit, and the panic
-lands on the first `analogRead()` — the line before it is the last thing
-printed. Two runs of the same sketch, differing only in whether they call
-`analogRead`, separate the cause: without it the firmware runs all eight
-seconds and reports `exit: 124` with every pin event captured; with it the core
-panics immediately.
-
-Nothing in the workflow can fix this — it is the emulator, not the build. A
-sketch that must run to completion in QEMU should avoid `analogRead()`, or the
-lane will report a panic after the events already captured. `PX ANALOG` lines
-still replay in the browser, where the ADC part is modelled.
+This is intentionally a deterministic preview, not a general ESP32 emulator:
+dynamic pin values and unsupported peripherals must use explicit PX markers or
+remain unsupported. Compilation still validates the real board toolchain and
+the returned image remains suitable for hardware flashing.
 
 ### build.extra_flags must keep `-DESP32`
 

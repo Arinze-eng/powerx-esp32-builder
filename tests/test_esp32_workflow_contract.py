@@ -22,34 +22,24 @@ def test_arduino_core_install_provides_pyserial_for_bundled_esptool() -> None:
     assert install < text.index("python3-serial") < next_step
 
 
-def test_firmware_is_booted_only_after_a_successful_build() -> None:
+def test_actions_lane_never_boots_server_side_qemu() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "- name: Boot the firmware in Espressif QEMU" in text
-    assert "python3 scripts/esp32_qemu_boot.py" in text
-    boot = text.index("- name: Boot the firmware in Espressif QEMU")
-    boot_block = text[boot : text.index("- name: Package compile result")]
-    assert "if: steps.build.outputs.status == '0'" in boot_block
-    # A boot problem must never turn a good compile into a failed job.
-    assert "continue-on-error: true" in boot_block
-    # A firmware that loops forever must not hold the runner.
-    assert "timeout" in boot_block
+    assert "Extract compile-only canvas trace" in text
+    assert "scripts/esp32_source_trace.py" in text
+    assert "Boot the firmware in Espressif QEMU" not in text
+    assert "--work-root /tmp/powerx-qemu" not in text
 
 
-def test_qemu_runtime_libraries_are_installed_before_boot() -> None:
+def test_no_qemu_runtime_libraries_are_needed() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    libs = text.index("- name: Install QEMU runtime libraries")
-    boot = text.index("- name: Boot the firmware in Espressif QEMU")
-    assert libs < boot
-    for package in ("libslirp0", "libpixman-1-0", "libgcrypt20", "libsdl2-2.0-0"):
-        assert package in text
+    assert "Install QEMU runtime libraries" not in text
 
 
 def test_package_step_returns_serial_output_keys() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "/tmp/qemu-boot.json" in text
-    for key in ("program_runner", "program_stdout", "program_exit", "program_error",
-                "program_gpio"):
-        assert f"'{key}'" in text
+    assert "/tmp/powerx-trace.json" in text
+    assert "result['program_gpio']" in text
+    assert "trace_mode" in text
 
 
 def test_arduino_build_assembles_a_flashable_image_before_packaging() -> None:
