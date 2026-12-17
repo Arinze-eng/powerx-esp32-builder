@@ -6,6 +6,7 @@ by the sketch as PX markers and cannot be guessed from source safely.
 """
 from __future__ import annotations
 
+import base64
 import pathlib
 import re
 from typing import Any
@@ -20,6 +21,8 @@ _PX = re.compile(r"\bPX_(GPIO|PWM|PULL|TONE|ANALOG)\s*\(\s*([^\)]*)\)", re.I)
 _DISP_CTRL = re.compile(r"\bPX_DISP_CTRL\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*(0x[0-9a-f]+|\d+)\s*\)", re.I)
 _DISP_BYTES = re.compile(r"\bPX_DISP_BYTES\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*\{([^}]*)\}\s*,\s*(\d+)\s*\)", re.I)
 _I2C = re.compile(r"\bPX_I2C_WRITE\s*\(\s*(0x[0-9a-f]+|\d+)\s*,\s*\{([^}]*)\}\s*\)", re.I)
+_LCD_DECL = re.compile(r"LiquidCrystal_I2C\s+([A-Za-z_]\w*)\s*\(\s*(0x[0-9a-f]+|\d+)\s*,", re.I)
+_LCD_PRINT = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*print\s*\(\s*\"((?:\\.|[^\"])*)\"\s*\)", re.I)
 
 
 def _number(value: str) -> int | None:
@@ -45,7 +48,17 @@ def extract_source_trace(root: pathlib.Path) -> list[dict[str, Any]]:
             continue
         # Remove comments so examples in prose cannot become hardware events.
         text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+        lcd_addresses = {m.group(1): _number(m.group(2)) for m in _LCD_DECL.finditer(text)}
         for line_no, line in enumerate(text.splitlines()):
+            for match in _LCD_PRINT.finditer(line):
+                addr = lcd_addresses.get(match.group(1))
+                if addr is not None:
+                    # Keep the transport contract JSON-safe and byte exact; the
+                    # browser decodes this into HD44780 character bytes.
+                    raw = bytes(match.group(2), "utf-8").decode("unicode_escape").encode("utf-8")
+                    if len(raw) <= 256:
+                        event = _event(0, "LCD_TEXT", addr & 0x7F, [base64.b64encode(raw).decode("ascii")])
+                        if event: records.append((line_no, event))
             for match in _DISP_CTRL.finditer(line):
                 addr, value = _number(match.group(1)), _number(match.group(2))
                 if addr is not None and value is not None:

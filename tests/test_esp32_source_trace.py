@@ -35,3 +35,12 @@ def test_trace_is_bounded_and_ignores_comments(tmp_path):
     events = extract_source_trace(tmp_path)
     assert len(events) <= 400
     assert all(0 <= event["at"] <= 10 for event in events)
+
+
+def test_liquid_crystal_i2c_literal_print_is_replayed(tmp_path):
+    (tmp_path / "powerx-sketch.ino").write_text(
+        'LiquidCrystal_I2C lcd(0x27, 16, 2);\nvoid loop() { lcd.print("HELLO"); }\n',
+        encoding="utf-8",
+    )
+    events = extract_source_trace(tmp_path)
+    assert events == [{"at": 0.0, "op": "LCD_TEXT", "pin": 0x27, "args": ["SEVMTE8="]}]
