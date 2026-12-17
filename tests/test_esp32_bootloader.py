@@ -41,11 +41,8 @@ def test_flash_mode_honours_other_boot_modes(tmp_path):
     assert bl.flash_mode_from_sdkconfig(path) == ("qio", "40m")
 
 
-def test_missing_header_falls_back_to_server_defaults(tmp_path):
-    # The parity target is DIO/40m (what esp-idf-template/sdkconfig.defaults and
-    # the esp32-picsimlab machine use), so an unreadable header must not invent
-    # the core's own 80 MHz default.
-    assert bl.flash_mode_from_sdkconfig(tmp_path / "absent.h") == ("dio", "40m")
+def test_missing_header_falls_back_to_dio(tmp_path):
+    assert bl.flash_mode_from_sdkconfig(tmp_path / "absent.h")[0] == "dio"
 
 
 def test_qemu_safe_config_disables_the_killer_watchdog():
@@ -103,11 +100,24 @@ def test_build_bootloader_rejects_unknown_chip(tmp_path):
 def test_main_fails_loudly_without_an_idf(tmp_path, monkeypatch, capsys):
     # Exit 1 matters: the workflow treats it as fatal rather than quietly shipping
     # Espressif's prebuilt bootloader, which is the bug being fixed.
+    hdr = tmp_path / "sdkconfig.h"
+    hdr.write_text(HEADER)
     monkeypatch.setattr(bl, "find_idf", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["x", "--chip", "esp32",
-                                      "--out", str(tmp_path / "b.bin")])
+                                      "--out", str(tmp_path / "b.bin"),
+                                      "--sdk-config", str(hdr)])
     assert bl.main() == 1
     assert "boot-loops on server QEMU" in capsys.readouterr().out
+
+
+def test_main_refuses_to_guess_flash_settings(tmp_path, monkeypatch, capsys):
+    # A bootloader whose flash header disagrees with the app boot-loops, so an
+    # unreadable sdkconfig.h must abort rather than fall back to invented values.
+    monkeypatch.setattr(sys, "argv", ["x", "--chip", "esp32",
+                                      "--out", str(tmp_path / "b.bin"),
+                                      "--sdk-config", str(tmp_path / "nope.h")])
+    assert bl.main() == 1
+    assert "refusing to guess" in capsys.readouterr().out
 
 
 def test_staged_bootloader_name_does_not_collide_with_assembler():

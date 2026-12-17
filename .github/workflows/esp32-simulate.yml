@@ -397,7 +397,6 @@ jobs:
               --out /tmp/powerx-sketch/bootloader.bin \
               --sdk-config "$SDK_HDR" \
               ${IDF_LOCAL:+--idf-path "$IDF_LOCAL"} \
-              --flash-mode dio --flash-freq 40m --flash-size 4MB \
               2>&1 | tee -a /tmp/compile.log
             bl_status=${PIPESTATUS[0]}
             if [ "$bl_status" != "0" ]; then

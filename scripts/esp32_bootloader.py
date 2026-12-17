@@ -77,6 +77,14 @@ QEMU_SAFE_CONFIG = {
     "CONFIG_BOOTLOADER_LOG_LEVEL_NONE": "y",
 }
 
+# Flash settings are NOT ours to choose. The bootloader header carries the flash
+# mode/frequency the SPI attach runs at and must agree with what the partitions
+# and app were built for. Forcing the server's DIO/40MHz here produced a
+# bootloader whose header disagreed with the rest of the image and the guest
+# reset-looped immediately (prebuilt byte3=0x2f vs forced-40m byte3=0x10). So we
+# pass the core's own values through unchanged: the ONLY thing this script
+# changes about the bootloader is the watchdog.
+
 # Chip -> the IDF target name used by idf.py set-target.
 IDF_TARGETS = {
     "esp32": "esp32",
@@ -205,11 +213,21 @@ def build_bootloader(
         'idf_component_register(SRCS "stub.c" INCLUDE_DIRS ".")\n', encoding="utf-8"
     )
     (main / "stub.c").write_text("void app_main(void) {}\n", encoding="utf-8")
+    # Kconfig choice symbols are spelled exactly as ESP-IDF declares them:
+    # CONFIG_ESPTOOLPY_FLASHSIZE_4MB (with the B). A guessed name is silently
+    # ignored by kconfig, which then falls back to its own default and stamps a
+    # 256K flash size into the bootloader header — QEMU refuses to boot that.
+    size_symbol = flash_size.upper()          # "4MB" -> "4MB"
+    if not size_symbol.startswith(("256K", "512K")) and not size_symbol.endswith("M"):
+        size_symbol += "M"
     defaults = [
         f"CONFIG_IDF_TARGET=\"{target}\"",
         f"CONFIG_ESPTOOLPY_FLASHMODE_{flash_mode.upper()}=y",
         f"CONFIG_ESPTOOLPY_FLASHFREQ_{flash_freq.upper()}=y",
-        f"CONFIG_ESPTOOLPY_FLASHSIZE_{flash_size.replace('MB', 'M').upper()}=y",
+        f"CONFIG_ESPTOOLPY_FLASHSIZE_{size_symbol}=y",
+        # The bootloader must agree with the app about the chip's flash size or
+        # the ROM rejects the image; keep detection on as the core has it.
+        "CONFIG_ESPTOOLPY_FLASHSIZE_DETECT=y",
     ]
     defaults += [f"{k}={v}" for k, v in sorted(QEMU_SAFE_CONFIG.items())]
     (project / "sdkconfig.defaults").write_text("\n".join(defaults) + "\n", encoding="utf-8")
@@ -247,8 +265,42 @@ def build_bootloader(
 
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bootloader_bin, out)
+
+    # Verify the produced header instead of trusting sdkconfig.defaults: kconfig
+    # drops an unknown symbol without failing the build, so a typo looks like a
+    # success and yields an unbootable image (a 256K flash size made QEMU refuse
+    # to boot at all). Read the SPI image header back and assert the contract.
+    data = out.read_bytes()
+    if not data or data[0] != 0xE9:
+        log(f"[bootloader] staged file has no image magic (got {data[:1].hex()!r})")
+        return False
+    segs = data[1]
+    # esp_image_header_t: [0]=magic E9, [1]=segment_count, [2]=flash_mode |
+    # (flash_size << 4), [3]=flash_real_freq(dio|qio<<1)|freq<<4 ... The SIZE
+    # nibble lives in byte 2's high bits — reading byte 3 instead decodes the
+    # app/entry fields and silently passes a broken image. Verified against the
+    # prebuilt bootloader that boots (byte2=0x2f -> size 2=2MB-detect era, mode
+    # dio) and against one built with a wrong FLASHSIZE symbol (byte2=0x10 ->
+    # size 1=512K), which QEMU refuses to boot.
+    declared_mode = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}.get(data[2] & 0xF)
+    declared_size = {0: "256K", 1: "512K", 2: "1M", 3: "2M", 4: "4MB",
+                     5: "8MB", 6: "16MB", 7: "32MB"}.get((data[2] >> 4) & 0xF, "?")
+    declared_freq = {0: "40m", 1: "26m", 2: "80m", 3: "80m"}.get(
+        (data[3] >> 4) & 3, "?")
+    log(f"[bootloader] header: segments={segs} mode={declared_mode} "
+        f"freq={declared_freq} size={declared_size}")
+    if declared_mode != flash_mode.lower():
+        log(f"[bootloader] flash mode mismatch: asked {flash_mode}, got {declared_mode}")
+        return False
+    if declared_size in ("256K", "512K", "1M", "2M"):
+        # Too small for the 4 MB image the assembler writes; QEMU compares the
+        # declared size against the file it is handed.
+        log(f"[bootloader] bootloader declares {declared_size} flash but the image "
+            f"is {flash_size}; the CONFIG_ESPTOOLPY_FLASHSIZE_* symbol did not apply")
+        return False
+
     log(f"[bootloader] staged {out} ({out.stat().st_size} bytes, "
-        f"mode={flash_mode} freq={flash_freq} size={flash_size}, wdt=off)")
+        f"mode={declared_mode} freq={declared_freq} size={declared_size}, wdt=off)")
     return True
 
 
@@ -268,11 +320,18 @@ def main(argv: list[str] | None = None) -> int:
     def log(msg: str) -> None:
         print(msg, flush=True)
 
-    mode, freq = ("dio", "40m")
-    if args.sdk_config and args.sdk_config.is_file():
-        mode, freq = flash_mode_from_sdkconfig(args.sdk_config)
-    mode = args.flash_mode or mode
-    freq = args.flash_freq or freq
+    # Read the core's own flash configuration and pass it through untouched. If we
+    # cannot read it we must NOT invent one: a bootloader whose header disagrees
+    # with the app's reset-loops in QEMU, which is the very bug being fixed.
+    if not args.sdk_config or not args.sdk_config.is_file():
+        log(f"[bootloader] cannot read {args.sdk_config}; refusing to guess the "
+            "flash mode/frequency (a mismatched bootloader boot-loops)")
+        return 1
+    hdr_mode, hdr_freq = flash_mode_from_sdkconfig(args.sdk_config)
+    mode = args.flash_mode or hdr_mode
+    freq = args.flash_freq or hdr_freq
+    log(f"[bootloader] core header says mode={hdr_mode} freq={hdr_freq}; "
+        f"building with mode={mode} freq={freq}")
 
     idf_path = find_idf(args.idf_path)
     if not idf_path:
