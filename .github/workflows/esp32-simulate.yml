@@ -263,10 +263,16 @@ jobs:
 
       - name: Setup ESP-IDF
         run: |
-          if [ "$(cat /tmp/powerx-mode)" = "espidf" ]; then
-            git clone --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf.git /tmp/esp-idf
-            /tmp/esp-idf/install.sh esp32,esp32s2,esp32s3,esp32c3,esp32c6,esp32h2
-          fi
+          # Unconditional now, not espidf-only. espidf mode needs the toolchain to
+          # build the app; arduino mode needs it to rebuild the SECOND-STAGE
+          # BOOTLOADER from source (scripts/esp32_bootloader.py). The core ships a
+          # prebuilt bootloader ELF with CONFIG_BOOTLOADER_WDT_ENABLE=1 compiled in,
+          # and that 9 s watchdog fires before app_main(), so Actions-built firmware
+          # reset-looped on server QEMU with rst:0x7 (TG0WDT_SYS_RESET). Neither a
+          # sdkconfig.h edit nor a -D flag can change machine code, so the only fix
+          # is to compile our own. See ESP32_BOOTPARITY_HANDOVER.md section 2.
+          git clone --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf.git /tmp/esp-idf
+          /tmp/esp-idf/install.sh esp32,esp32s2,esp32s3,esp32c3,esp32c6,esp32h2
 
       - name: Compile ESP32 project
         id: build
@@ -370,6 +376,29 @@ jobs:
             # library that defines it itself gets a harmless redefinition of the
             # same number.
             ESP32_BUILD_EXTRA_FLAGS="-DESP32 -DLED_BUILTIN=2 -DCORE_DEBUG_LEVEL=0 -DCONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=0 -DCONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=0"
+            # Replace Espressif's PREBUILT bootloader with one built from source,
+            # WDT-off, matching the server lane. The sdkconfig.h patch above cannot
+            # reach this: the shipped bootloader_{boot}_{freq}.elf is machine code
+            # compiled with CONFIG_BOOTLOADER_WDT_ENABLE=1 (9 s), and that watchdog
+            # fires before app_main(), so firmware reset-looped on server QEMU with
+            # rst:0x7 (TG0WDT_SYS_RESET). arduino-cli's prebuild hook copies a
+            # bootloader.bin found in the SKETCH directory in preference to that
+            # ELF, which is the seam used here. Fatal if it fails: falling back to
+            # the prebuilt image restores the boot loop.
+            CHIP=$(echo "$fqbn" | cut -d: -f3)
+            CORE_VER=$(ls "$HOME/.arduino15/packages/esp32/hardware/esp32" 2>/dev/null | tail -1)
+            SDK_HDR="$HOME/.arduino15/packages/esp32/hardware/esp32/${CORE_VER}/tools/sdk/${CHIP}/dio_qspi/include/sdkconfig.h"
+            python3 scripts/esp32_bootloader.py \
+              --chip "$CHIP" \
+              --out /tmp/powerx-sketch/bootloader.bin \
+              --sdk-config "$SDK_HDR" \
+              --flash-mode dio --flash-freq 40m --flash-size 4MB \
+              2>&1 | tee -a /tmp/compile.log
+            bl_status=${PIPESTATUS[0]}
+            if [ "$bl_status" != "0" ]; then
+              echo "::error::could not build a QEMU-safe bootloader; refusing to ship Espressif's prebuilt one (it boot-loops on server QEMU)"
+              exit 1
+            fi
             arduino-cli compile --fqbn "$fqbn" "${option_args[@]}" \
               --build-property "build.extra_flags=${ESP32_BUILD_EXTRA_FLAGS} {build.extra_flags.$(echo "$fqbn" | cut -d: -f3)}" \
               --export-binaries /tmp/powerx-sketch 2>&1 | tee /tmp/compile.log

@@ -59,6 +59,14 @@ import sys
 # per core generation (classic ESP32 predates the CONFIG_ESP_* rename), so each
 # entry lists every alias worth rewriting; absent aliases are simply skipped.
 TARGETS: dict[str, dict[str, int]] = {
+    # THE KILLER: the bootloader's own watchdog (9000 ms). It fires before
+    # app_main(), so no runtime patch can intercept it; only the header works.
+    # The server lane builds the bootloader from source with this off; Actions
+    # copies Espressif's prebuilt ELF, which has it on. This asymmetry IS the bug.
+    "BOOTLOADER_WDT": {
+        "CONFIG_BOOTLOADER_WDT_ENABLE": 0,
+        "CONFIG_ESP32_BOOTLOADER_WDT_ENABLE": 0,
+    },
     # Watchdogs: guest time is not wall-clock under an emulator, and a sketch
     # that blocks in loop() must not be reset for doing so.
     "CONFIG_ESP_TASK_WDT": {"CONFIG_ESP_TASK_WDT": 0, "CONFIG_ESP32_TASK_WDT": 0},
